@@ -3,9 +3,11 @@
 // the same time.
 
 #if NET10_0_OR_GREATER
+using System.Diagnostics;
 using Shouldly;
 using SqlDataPack.IntegrationTests.Harness;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace SqlDataPack.IntegrationTests.Tests;
 
@@ -40,9 +42,13 @@ public sealed class SingleFileCliTests {
                                           """;
 
     private readonly SqlServerContainerFixture _fixture;
+    private readonly ITestOutputHelper _output;
+    private readonly PublishedCliHarness _cli;
 
-    public SingleFileCliTests(SqlServerContainerFixture fixture) {
+    public SingleFileCliTests(SqlServerContainerFixture fixture, ITestOutputHelper output) {
         _fixture = fixture;
+        _output = output;
+        _cli = new PublishedCliHarness(output);
     }
 
     /// <summary>
@@ -53,7 +59,7 @@ public sealed class SingleFileCliTests {
     /// </summary>
     [Fact]
     public async Task PublishedBinary_IsOneFile() {
-        var directory = await PublishedCliHarness.GetOutputDirectoryAsync();
+        var directory = await _cli.GetOutputDirectoryAsync();
 
         var files = Directory.GetFiles(directory);
 
@@ -66,7 +72,7 @@ public sealed class SingleFileCliTests {
         await source.ExecuteSqlAsync(SqlScriptLoader.LoadEmbeddedScript(SourceFixture));
         await using var sqlite = new SqliteTempFileHarness();
 
-        var export = await PublishedCliHarness.RunAsync([
+        var export = await _cli.RunAsync("Data-only export", [
             "export",
             "--connection", source.ConnectionString,
             "--out", sqlite.FilePath,
@@ -82,7 +88,7 @@ public sealed class SingleFileCliTests {
         await target.ExecuteSqlAsync(SqlScriptLoader.LoadEmbeddedScript(SourceFixture));
         await target.ExecuteSqlAsync(EmptyTheTarget);
 
-        var import = await PublishedCliHarness.RunAsync([
+        var import = await _cli.RunAsync("Data-only import", [
             "import", sqlite.FilePath,
             "--connection", target.ConnectionString
         ]);
@@ -98,33 +104,47 @@ public sealed class SingleFileCliTests {
     /// </summary>
     [Fact]
     public async Task ExportWithDacpac_ThenDeployIntoAnEmptyTarget_WorksFromTheSingleFileBinary() {
-        await using var source = await SqlServerFixtureDatabase.CreateAsync(_fixture);
-        await source.ExecuteSqlAsync(SqlScriptLoader.LoadEmbeddedScript(SourceFixture));
-        await using var sqlite = new SqliteTempFileHarness();
+        Stopwatch cleanup;
+        // Give the async disposals their own timing without changing their order.
+        {
+            _output.WriteLine("Source database setup started");
+            var sourceSetup = Stopwatch.StartNew();
+            await using var source = await SqlServerFixtureDatabase.CreateAsync(_fixture);
+            await source.ExecuteSqlAsync(SqlScriptLoader.LoadEmbeddedScript(SourceFixture));
+            _output.WriteLine("Source database setup completed in {0:c}", sourceSetup.Elapsed);
+            await using var sqlite = new SqliteTempFileHarness();
 
-        var export = await PublishedCliHarness.RunAsync([
-            "export",
-            "--connection", source.ConnectionString,
-            "--out", sqlite.FilePath,
-            "--schema", "dacpac",
-            "--exclude-column", UnsupportedColumn,
-            "--overwrite"
-        ]);
+            var export = await _cli.RunAsync("Whole-database DacFx export", [
+                "export",
+                "--connection", source.ConnectionString,
+                "--out", sqlite.FilePath,
+                "--schema", "dacpac",
+                "--exclude-column", UnsupportedColumn,
+                "--overwrite"
+            ]);
 
-        export.ExitCode.ShouldBe(0, export.AllOutput);
-        export.AllOutput.ShouldNotContain("The path is empty");
+            export.ExitCode.ShouldBe(0, export.AllOutput);
+            export.AllOutput.ShouldNotContain("The path is empty");
 
-        // Empty target: without the dacpac there would be nothing to import into.
-        await using var target = await SqlServerFixtureDatabase.CreateAsync(_fixture);
+            // Empty target: without the dacpac there would be nothing to import into.
+            _output.WriteLine("Target database setup started");
+            var targetSetup = Stopwatch.StartNew();
+            await using var target = await SqlServerFixtureDatabase.CreateAsync(_fixture);
+            _output.WriteLine("Target database setup completed in {0:c}", targetSetup.Elapsed);
 
-        var import = await PublishedCliHarness.RunAsync([
-            "import", sqlite.FilePath,
-            "--connection", target.ConnectionString,
-            "--deploy-schema", "dacpac"
-        ]);
+            var import = await _cli.RunAsync("DacFx deploy and import", [
+                "import", sqlite.FilePath,
+                "--connection", target.ConnectionString,
+                "--deploy-schema", "dacpac"
+            ]);
 
-        import.ExitCode.ShouldBe(0, import.AllOutput);
-        (await target.ScalarIntAsync("SELECT COUNT(*) FROM dbo.Customers")).ShouldBe(await source.ScalarIntAsync("SELECT COUNT(*) FROM dbo.Customers"));
+            import.ExitCode.ShouldBe(0, import.AllOutput);
+            (await target.ScalarIntAsync("SELECT COUNT(*) FROM dbo.Customers")).ShouldBe(await source.ScalarIntAsync("SELECT COUNT(*) FROM dbo.Customers"));
+
+            _output.WriteLine("Database and package cleanup started");
+            cleanup = Stopwatch.StartNew();
+        }
+        _output.WriteLine("Database and package cleanup finished in {0:c}", cleanup.Elapsed);
     }
 
     /// <summary>
@@ -144,7 +164,7 @@ public sealed class SingleFileCliTests {
                                                   """);
 
         try {
-            var export = await PublishedCliHarness.RunAsync([
+            var export = await _cli.RunAsync("Selected-table DacFx export", [
                 "export",
                 "--connection", source.ConnectionString,
                 "--out", sqlite.FilePath,
@@ -171,7 +191,7 @@ public sealed class SingleFileCliTests {
     public async Task AMissingPackage_FailsWithAMessageRatherThanAStackTrace() {
         await using var target = await SqlServerFixtureDatabase.CreateAsync(_fixture);
 
-        var import = await PublishedCliHarness.RunAsync([
+        var import = await _cli.RunAsync("Missing-package import", [
             "import", Path.Combine(Path.GetTempPath(), $"no-such-package-{Guid.NewGuid():N}.sqlite"),
             "--connection", target.ConnectionString
         ]);
@@ -187,7 +207,7 @@ public sealed class SingleFileCliTests {
     /// </summary>
     [Fact]
     public async Task AnUnreachableServer_ReportsAMessageAndNotAStackTrace() {
-        var import = await PublishedCliHarness.RunAsync([
+        var import = await _cli.RunAsync("Unreachable-server export", [
             "export",
             "--connection", "Server=127.0.0.1,1;Database=nope;User Id=sa;Password=no;Connect Timeout=2;TrustServerCertificate=true",
             "--out", Path.Combine(Path.GetTempPath(), $"zsdp-{Guid.NewGuid():N}.sqlite")
@@ -209,7 +229,7 @@ public sealed class SingleFileCliTests {
                                                   """);
 
         try {
-            var export = await PublishedCliHarness.RunAsync([
+            var export = await _cli.RunAsync("Options validation", [
                 "export",
                 "--connection", _fixture.MasterConnectionString,
                 "--out", Path.Combine(Path.GetTempPath(), $"zsdp-{Guid.NewGuid():N}.sqlite"),

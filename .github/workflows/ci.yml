@@ -1,7 +1,7 @@
 name: CI
 
 # Docs-only changes skip the whole matrix. Nothing here reads the docs, and the
-# integration jobs alone are 8 SQL Server containers.
+# integration jobs alone start ten database containers.
 on:
   push:
     branches: [main]
@@ -187,12 +187,12 @@ jobs:
 
     # The suite multi-targets net8.0 and net10.0. Running the frameworks as a matrix
     # dimension rather than letting one `dotnet test` invocation walk both keeps each
-    # job to a single Testcontainers SQL Server startup and runs them in parallel.
+    # job to a single Testcontainers startup and runs them in parallel.
     strategy:
       fail-fast: false
       matrix:
         tfm: [net8.0, net10.0]
-        sqlserver: ["2017", "2019", "2022", "2025"]
+        sqlserver: ["2017", "2019", "2022", "2025", "Azure SQL Database"]
         # `sqlserver` is a matrix dimension above so these entries merge the image into
         # each matching combination. Were it absent from the base matrix, GitHub would
         # apply every include to every combination and the last one would win.
@@ -205,6 +205,8 @@ jobs:
             image: mcr.microsoft.com/mssql/server:2022-latest
           - sqlserver: "2025"
             image: mcr.microsoft.com/mssql/server:2025-latest
+          - sqlserver: "Azure SQL Database"
+            image: mcr.microsoft.com/mssql/azure-sql-db-server:latest
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -225,7 +227,7 @@ jobs:
       - run: dotnet build tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj -c Release --no-restore -f ${{ matrix.tfm }}
       # SingleFileCliTests publishes the CLI self-contained before it can run anything,
       # which takes minutes and produces an identical binary in every cell. The publish is
-      # cached per process, so four net10.0 cells means four publishes in four jobs. Run it
+      # cached per process, so each net10.0 cell would publish its own copy. Run it
       # in one cell and filter it out of the others. The cell has to be a net10.0 one; the
       # tests are gated on that in source.
       - name: Test
@@ -233,7 +235,7 @@ jobs:
           SQLDATAPACK_SQLSERVER_IMAGE: ${{ matrix.image }}
         run: |
           if [ "${{ matrix.tfm }}" = "net10.0" ] && [ "${{ matrix.sqlserver }}" = "2022" ]; then
-            dotnet test tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj -c Release --no-build -f ${{ matrix.tfm }} --verbosity normal
+            dotnet test tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj -c Release --no-build -f ${{ matrix.tfm }} --logger "console;verbosity=normal" -- xUnit.ShowLiveOutput=true
           else
             dotnet test tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj -c Release --no-build -f ${{ matrix.tfm }} --verbosity normal --filter "FullyQualifiedName!~SingleFileCliTests"
           fi

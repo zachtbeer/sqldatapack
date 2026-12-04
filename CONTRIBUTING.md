@@ -68,7 +68,14 @@ Run the full suite with:
 dotnet test SqlDataPack.slnx
 ```
 
-Integration tests use Testcontainers to start SQL Server. If Docker is unavailable, run the unit test project directly:
+Integration tests use Testcontainers to start SQL Server 2025 by default. To run them on Azure SQL Database, select Microsoft's public-preview image:
+
+```bash
+SQLDATAPACK_SQLSERVER_IMAGE=mcr.microsoft.com/mssql/azure-sql-db-server:latest \
+  dotnet test tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj
+```
+
+If Docker is unavailable, run the unit test project directly:
 
 ```bash
 dotnet test tests/SqlDataPack.Tests/SqlDataPack.Tests.csproj

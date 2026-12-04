@@ -66,14 +66,8 @@ public sealed class ValueFidelityRoundTripTests {
         // fixture later is compared too.
         await CrossDatabaseCompare.AssertTablesIdenticalAsync(source, target, "dbo.LegacyImportRows");
 
-        // EXCEPT compares floats with '=', which cannot see a lost sign bit on zero or a dropped low bit.
-        (await source.ScalarIntAsync($"""
-                                      SELECT COUNT(*)
-                                      FROM [{source.DatabaseName}].[dbo].[LegacyImportRows] s
-                                      INNER JOIN [{target.DatabaseName}].[dbo].[LegacyImportRows] t ON t.LegacyImportRowId = s.LegacyImportRowId
-                                      WHERE CONVERT(BINARY(8), s.FloatValue) <> CONVERT(BINARY(8), t.FloatValue)
-                                         OR CONVERT(BINARY(4), s.RealValue) <> CONVERT(BINARY(4), t.RealValue)
-                                      """)).ShouldBe(0);
+        // Numeric equality cannot see a lost sign bit on zero or a dropped low bit.
+        await AssertByteRowsEqualAsync(source, target, "dbo.LegacyImportRows", "LegacyImportRowId", "FloatValue", "RealValue");
     }
 
     [Fact]
@@ -88,19 +82,12 @@ public sealed class ValueFidelityRoundTripTests {
         var importResult = await new SqlDataPackImporter().ImportAsync(sqlite.FilePath, target.ConnectionString);
 
         importResult.RowCount.ShouldBe(3);
-        // The mismatch query inner-joins, so a dropped row would otherwise read as a clean pass.
         (await target.ScalarIntAsync("SELECT COUNT(*) FROM dbo.ChronoExtremes")).ShouldBe(3);
 
-        var mismatches = await source.ReadStringsAsync(ByteMismatchSql(
-            source,
-            target,
-            "[dbo].[ChronoExtremes]",
-            "ChronoExtremeId",
+        await AssertByteRowsEqualAsync(source, target, "dbo.ChronoExtremes", "ChronoExtremeId",
             "Dt2Precision0", "Dt2Precision1", "Dt2Precision2", "Dt2Precision3", "Dt2Precision4",
             "Dt2Precision5", "Dt2Precision6", "Dt2Precision7", "DateOnly", "SmallDt", "RegularDt",
-            "TimeOfDay", "OffsetHigh", "OffsetLow"));
-
-        mismatches.ShouldBeEmpty();
+            "TimeOfDay", "OffsetHigh", "OffsetLow");
 
         // The raw bytes above already carry the offset, but a value silently normalized to UTC is the
         // failure worth naming: +14:00 and -14:00 have to still be +14:00 and -14:00 in the target.
@@ -172,10 +159,8 @@ public sealed class ValueFidelityRoundTripTests {
         importResult.RowCount.ShouldBe(3);
         (await target.ScalarIntAsync("SELECT COUNT(*) FROM dbo.FixedWidthTexts")).ShouldBe(3);
 
-        var mismatches = await source.ReadStringsAsync(ByteMismatchSql(
-            source, target, "[dbo].[FixedWidthTexts]", "FixedWidthTextId",
-            "CodeChar", "CodeNChar", "LabelVarchar", "LabelNVarchar"));
-        mismatches.ShouldBeEmpty();
+        await AssertByteRowsEqualAsync(source, target, "dbo.FixedWidthTexts", "FixedWidthTextId",
+            "CodeChar", "CodeNChar", "LabelVarchar", "LabelNVarchar");
 
         // The byte compare above only says target == source, so the padding rules get named outright:
         // CHAR(10)/NCHAR(10) sit at 10 and 20 bytes on every row including the empty-string one, VARCHAR
@@ -217,22 +202,21 @@ public sealed class ValueFidelityRoundTripTests {
             (Column: "LabelNVarchar", TargetType: "VARCHAR(50)")
         };
 
-        var notCastEquivalent = await source.ReadStringsAsync(string.Join("\nUNION ALL\n", swapped.Select(column => $"""
-                                                                                                                     SELECT '{column.Column} (row ' + CONVERT(VARCHAR(12), s.FixedWidthTextId) + ')' AS Mismatch
-                                                                                                                     FROM [{source.DatabaseName}].[dbo].[FixedWidthTexts] s
-                                                                                                                     INNER JOIN [{target.DatabaseName}].[dbo].[FixedWidthTexts] t ON t.FixedWidthTextId = s.FixedWidthTextId
-                                                                                                                     WHERE CONVERT(VARBINARY(MAX), t.[{column.Column}]) <> CONVERT(VARBINARY(MAX), CAST(s.[{column.Column}] AS {column.TargetType}))
-                                                                                                                     """)) + "\nORDER BY Mismatch");
-        notCastEquivalent.ShouldBeEmpty();
+        var changed = new List<string>();
+        foreach (var (column, targetType) in swapped) {
+            var sourceCast = await ReadByteRowsAsync(source, "dbo.FixedWidthTexts", "FixedWidthTextId", $"CAST([{column}] AS {targetType})");
+            var stored = await ReadByteRowsAsync(target, "dbo.FixedWidthTexts", "FixedWidthTextId", $"[{column}]");
+            stored.Select(row => string.Join("|", row)).ShouldBe(sourceCast.Select(row => string.Join("|", row)),
+                $"{column} should match SQL Server's conversion to {targetType}.");
 
-        // Which values that conversion actually changed, compared as UTF-16 bytes on both sides: only the
-        // NVARCHAR-into-VARCHAR column, and only the row carrying characters the target code page cannot hold.
-        var changed = await source.ReadStringsAsync(string.Join("\nUNION ALL\n", swapped.Select(column => $"""
-                                                                                                           SELECT '{column.Column} (row ' + CONVERT(VARCHAR(12), s.FixedWidthTextId) + ')' AS Changed
-                                                                                                           FROM [{source.DatabaseName}].[dbo].[FixedWidthTexts] s
-                                                                                                           INNER JOIN [{target.DatabaseName}].[dbo].[FixedWidthTexts] t ON t.FixedWidthTextId = s.FixedWidthTextId
-                                                                                                           WHERE CONVERT(VARBINARY(MAX), CAST(t.[{column.Column}] AS NVARCHAR(50))) <> CONVERT(VARBINARY(MAX), CAST(s.[{column.Column}] AS NVARCHAR(50)))
-                                                                                                           """)) + "\nORDER BY Changed");
+            // Normalize both sides to UTF-16 before checking which characters changed.
+            var sourceUnicode = await ReadByteRowsAsync(source, "dbo.FixedWidthTexts", "FixedWidthTextId", $"CAST([{column}] AS NVARCHAR(50))");
+            var targetUnicode = await ReadByteRowsAsync(target, "dbo.FixedWidthTexts", "FixedWidthTextId", $"CAST([{column}] AS NVARCHAR(50))");
+            changed.AddRange(sourceUnicode.Zip(targetUnicode)
+                .Where(pair => pair.First[1] != pair.Second[1])
+                .Select(pair => $"{column} (row {pair.First[0]})"));
+        }
+
         changed.ShouldBe(["LabelNVarchar (row 1)"]);
 
         // Eight UTF-16 characters in, one byte per character out, with both CJK characters replaced by '?'.
@@ -263,23 +247,18 @@ public sealed class ValueFidelityRoundTripTests {
                                            """);
     }
 
-    /// <summary>
-    /// Every column-and-row pair whose bytes differ between the two databases, as one query over three-part
-    /// names. VARBINARY equality is stricter than <c>DATEDIFF_BIG(ns, ...)</c> and works for every type here,
-    /// including the year-0001 and year-9999 rows a nanosecond DATEDIFF overflows on.
-    /// </summary>
-    private static string ByteMismatchSql(SqlServerFixtureDatabase source, SqlServerFixtureDatabase target, string table, string keyColumn, params string[] columns) {
-        var blocks = columns.Select(column => $"""
-                                               SELECT '{column} (row ' + CONVERT(VARCHAR(12), s.[{keyColumn}]) + ')' AS Mismatch
-                                               FROM [{source.DatabaseName}].{table} s
-                                               INNER JOIN [{target.DatabaseName}].{table} t ON t.[{keyColumn}] = s.[{keyColumn}]
-                                               WHERE CASE
-                                                         WHEN CONVERT(VARBINARY(MAX), s.[{column}]) = CONVERT(VARBINARY(MAX), t.[{column}]) THEN 1
-                                                         WHEN s.[{column}] IS NULL AND t.[{column}] IS NULL THEN 1
-                                                         ELSE 0
-                                                     END = 0
-                                               """);
+    private static async Task AssertByteRowsEqualAsync(SqlServerFixtureDatabase source, SqlServerFixtureDatabase target, string table, string keyColumn, params string[] columns) {
+        var expressions = columns.Select(column => $"[{column}]").ToArray();
+        var expected = await ReadByteRowsAsync(source, table, keyColumn, expressions);
+        var actual = await ReadByteRowsAsync(target, table, keyColumn, expressions);
+        actual.Count.ShouldBe(expected.Count);
+        for (var i = 0; i < expected.Count; i++) {
+            actual[i].ShouldBe(expected[i], $"{table}, {keyColumn}={expected[i][0]}. Compared columns: {string.Join(", ", columns)}");
+        }
+    }
 
-        return string.Join("\nUNION ALL\n", blocks) + "\nORDER BY Mismatch";
+    private static Task<IReadOnlyList<IReadOnlyList<string>>> ReadByteRowsAsync(SqlServerFixtureDatabase database, string table, string keyColumn, params string[] expressions) {
+        var hexColumns = string.Join(", ", expressions.Select(expression => $"CONVERT(VARCHAR(MAX), CONVERT(VARBINARY(MAX), {expression}), 2)"));
+        return database.ReadRecordsAsync($"SELECT [{keyColumn}], {hexColumns} FROM {table} ORDER BY [{keyColumn}]");
     }
 }

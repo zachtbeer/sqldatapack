@@ -5,12 +5,14 @@ namespace SqlDataPack.IntegrationTests.Harness;
 
 internal sealed class SqlServerFixtureDatabase : IAsyncDisposable {
     private readonly string _masterConnectionString;
+    private readonly bool _usesAzureDatabaseLifecycle;
 
     public string DatabaseName { get; }
     public string ConnectionString { get; }
 
-    public SqlServerFixtureDatabase(string masterConnectionString, string databaseName, string connectionString) {
-        _masterConnectionString = masterConnectionString;
+    private SqlServerFixtureDatabase(SqlServerContainerFixture fixture, string databaseName, string connectionString) {
+        _masterConnectionString = fixture.MasterConnectionString;
+        _usesAzureDatabaseLifecycle = fixture.UsesAzureDatabaseLifecycle;
         DatabaseName = databaseName;
         ConnectionString = connectionString;
     }
@@ -26,14 +28,14 @@ internal sealed class SqlServerFixtureDatabase : IAsyncDisposable {
     public static async Task<SqlServerFixtureDatabase> CreateAsync(SqlServerContainerFixture fixture, bool previewFeatures) {
         var databaseName = $"zsdp_{Guid.NewGuid():N}";
         var connectionString = await fixture.CreateDatabaseAsync(databaseName, previewFeatures);
-        return new SqlServerFixtureDatabase(fixture.MasterConnectionString, databaseName, connectionString);
+        return new SqlServerFixtureDatabase(fixture, databaseName, connectionString);
     }
 
     /// <summary>Creates a database with <c>CONTAINMENT = PARTIAL</c>. See azure-partial-containment.sql.</summary>
     public static async Task<SqlServerFixtureDatabase> CreateContainedAsync(SqlServerContainerFixture fixture) {
         var databaseName = $"zsdp_{Guid.NewGuid():N}";
         var connectionString = await fixture.CreateContainedDatabaseAsync(databaseName);
-        return new SqlServerFixtureDatabase(fixture.MasterConnectionString, databaseName, connectionString);
+        return new SqlServerFixtureDatabase(fixture, databaseName, connectionString);
     }
 
     /// <summary>
@@ -147,7 +149,8 @@ internal sealed class SqlServerFixtureDatabase : IAsyncDisposable {
         await using var master = new SqlConnection(_masterConnectionString);
         await master.OpenAsync();
 
-        await using (var singleUser = master.CreateCommand()) {
+        if (!_usesAzureDatabaseLifecycle) {
+            await using var singleUser = master.CreateCommand();
             singleUser.CommandText = $"ALTER DATABASE [{DatabaseName}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE";
             singleUser.CommandTimeout = 120;
             await singleUser.ExecuteNonQueryAsync();
