@@ -274,7 +274,7 @@ public sealed class ImportOutcomeTests {
     /// </summary>
     [SkippableFact]
     public async Task Import_NullableJsonColumn_WarnsThatRowsAreBatchedOneAtATime() {
-        Requires.SqlServer2025(_fixture);
+        Requires.NativeJson(_fixture);
 
         await using var source = await SqlServerFixtureDatabase.CreateAsync(_fixture);
         await source.ExecuteSqlAsync("CREATE TABLE dbo.Docs (Id INT NOT NULL PRIMARY KEY, Payload JSON NULL); INSERT INTO dbo.Docs VALUES (1, '{\"a\":1}'), (2, NULL), (3, '{\"b\":2}');");

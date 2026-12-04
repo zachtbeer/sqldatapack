@@ -7,6 +7,7 @@ namespace SqlDataPack.IntegrationTests.Harness;
 public sealed class SqlServerContainerFixture : IAsyncLifetime {
     public const string SqlServerImageEnvironmentVariable = "SQLDATAPACK_SQLSERVER_IMAGE";
     public const string DefaultSqlServerImage = "mcr.microsoft.com/mssql/server:2025-latest";
+    public const string AzureSqlImage = "mcr.microsoft.com/mssql/azure-sql-db-server";
 
     private readonly MsSqlContainer _container;
     private readonly SemaphoreSlim _containmentGate = new(1, 1);
@@ -22,19 +23,55 @@ public sealed class SqlServerContainerFixture : IAsyncLifetime {
     public string MasterConnectionString => _container.GetConnectionString();
     public string ImageName { get; }
     public int? ServerMajorVersion { get; private set; }
-    public bool IsSqlServer2025OrLater => ServerMajorVersion >= 17 || ImageName.Contains(":2025", StringComparison.OrdinalIgnoreCase);
-    public bool SupportsNativeJson => IsSqlServer2025OrLater;
-    public bool SupportsVector => IsSqlServer2025OrLater;
-
-    /// <summary>
-    /// float16 vectors are a preview feature on top of the 2025 vector type: the database also needs
-    /// <c>PREVIEW_FEATURES = ON</c>, which <see cref="CreateDatabaseAsync(string?, bool)"/> sets.
-    /// </summary>
-    public bool SupportsVectorFloat16 => IsSqlServer2025OrLater;
+    public int EngineEdition { get; private set; }
+    public bool IsAzureSqlDatabase => EngineEdition == 5;
+    internal bool UsesAzureDatabaseLifecycle => IsAzureSqlDatabase || IsAzureSqlImage;
+    public bool SupportsNativeJson { get; private set; }
+    public bool SupportsVector { get; private set; }
+    public bool SupportsVectorFloat16 { get; private set; }
+    private bool IsAzureSqlImage => string.Equals(ImageName.Split(':', '@')[0], AzureSqlImage, StringComparison.OrdinalIgnoreCase);
 
     public async Task InitializeAsync() {
         await _container.StartAsync();
-        ServerMajorVersion = await ReadServerMajorVersionAsync();
+        await using var database = await SqlServerFixtureDatabase.CreateAsync(this);
+        await using var connection = new SqlConnection(database.ConnectionString);
+        await connection.OpenAsync();
+        await using (var command = connection.CreateCommand()) {
+            command.CommandText = "SELECT CONVERT(int, SERVERPROPERTY('EngineEdition')), CONVERT(int, SERVERPROPERTY('ProductMajorVersion'))";
+            await using var reader = await command.ExecuteReaderAsync();
+            await reader.ReadAsync();
+            EngineEdition = reader.GetInt32(0);
+            ServerMajorVersion = reader.GetInt32(1);
+        }
+
+        if (IsAzureSqlImage && !IsAzureSqlDatabase) {
+            throw new InvalidOperationException($"Expected Azure SQL Database (EngineEdition 5) from '{ImageName}', got {EngineEdition}.");
+        }
+
+        SupportsNativeJson = await HasTypeAsync(connection, "json");
+        try {
+            // VECTOR can be usable even when TYPE_ID('vector') returns NULL.
+            await ExecuteAsync(connection, "CREATE TABLE dbo.VectorProbe (Value VECTOR(3));");
+            SupportsVector = true;
+        }
+        catch (SqlException exception) when (exception.Number is 102 or 243 or 2715) {
+            Console.WriteLine($"'{ImageName}' did not accept vectors: {exception.Message}");
+        }
+
+        if (IsAzureSqlImage && (!SupportsNativeJson || !SupportsVector)) {
+            throw new InvalidOperationException($"'{ImageName}' must support native JSON and vectors for the Azure SQL Database integration suite.");
+        }
+
+        if (SupportsVector) {
+            try {
+                await EnablePreviewFeaturesAsync(database.ConnectionString, database.DatabaseName);
+                await ExecuteAsync(connection, "CREATE TABLE dbo.VectorFloat16Probe (Value VECTOR(3, float16));");
+                SupportsVectorFloat16 = true;
+            }
+            catch (SqlException exception) when (exception.Class is >= 11 and <= 16) {
+                Console.WriteLine($"'{ImageName}' did not enable float16 vectors: {exception.Message}");
+            }
+        }
     }
 
     public async Task DisposeAsync() {
@@ -60,7 +97,7 @@ public sealed class SqlServerContainerFixture : IAsyncLifetime {
         await ExecuteAsync(master, $"CREATE DATABASE [{databaseName}]");
 
         if (previewFeatures) {
-            await ExecuteAsync(master, $"ALTER DATABASE [{databaseName}] SET PREVIEW_FEATURES = ON");
+            await EnablePreviewFeaturesAsync(WithCatalog(databaseName), databaseName);
         }
 
         return WithCatalog(databaseName);
@@ -100,14 +137,18 @@ public sealed class SqlServerContainerFixture : IAsyncLifetime {
         const string password = "R3str1cted!Principal_2026";
         var principal = $"zsdp_restricted_{Guid.NewGuid():N}";
 
-        await using (var master = new SqlConnection(MasterConnectionString)) {
+        if (!IsAzureSqlDatabase) {
+            await using var master = new SqlConnection(MasterConnectionString);
             await master.OpenAsync();
             await ExecuteAsync(master, $"CREATE LOGIN [{principal}] WITH PASSWORD = N'{password}', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF");
         }
 
         await using (var database = new SqlConnection(db.ConnectionString)) {
             await database.OpenAsync();
-            await ExecuteAsync(database, $"CREATE USER [{principal}] FOR LOGIN [{principal}]");
+            var createUser = IsAzureSqlDatabase
+                ? $"CREATE USER [{principal}] WITH PASSWORD = N'{password}'"
+                : $"CREATE USER [{principal}] FOR LOGIN [{principal}]";
+            await ExecuteAsync(database, createUser);
             await ExecuteAsync(database, $"ALTER ROLE db_owner ADD MEMBER [{principal}]");
 
             foreach (var deny in denyStatements) {
@@ -115,22 +156,9 @@ public sealed class SqlServerContainerFixture : IAsyncLifetime {
             }
         }
 
-        return new SqlConnectionStringBuilder(MasterConnectionString) {
+        return new SqlConnectionStringBuilder(db.ConnectionString) {
             InitialCatalog = db.DatabaseName,
             UserID = principal,
-            Password = password,
-            IntegratedSecurity = false
-        }.ConnectionString;
-    }
-
-    /// <summary>
-    /// A connection string for a login a fixture script created itself (temporal-suite.sql creates one), so a
-    /// test that must not run as <c>sa</c> can connect as it.
-    /// </summary>
-    internal string ConnectionStringFor(SqlServerFixtureDatabase db, string login, string password) {
-        return new SqlConnectionStringBuilder(MasterConnectionString) {
-            InitialCatalog = db.DatabaseName,
-            UserID = login,
             Password = password,
             IntegratedSecurity = false
         }.ConnectionString;
@@ -155,7 +183,16 @@ public sealed class SqlServerContainerFixture : IAsyncLifetime {
     }
 
     private string WithCatalog(string databaseName) {
-        return new SqlConnectionStringBuilder(MasterConnectionString) { InitialCatalog = databaseName }.ConnectionString;
+        return new SqlConnectionStringBuilder(MasterConnectionString) { InitialCatalog = databaseName, Pooling = !UsesAzureDatabaseLifecycle }.ConnectionString;
+    }
+
+    private async Task EnablePreviewFeaturesAsync(string connectionString, string databaseName) {
+        await using var connection = new SqlConnection(IsAzureSqlDatabase ? connectionString : MasterConnectionString);
+        await connection.OpenAsync();
+        var sql = IsAzureSqlDatabase
+            ? "ALTER DATABASE SCOPED CONFIGURATION SET PREVIEW_FEATURES = ON"
+            : $"ALTER DATABASE [{databaseName}] SET PREVIEW_FEATURES = ON";
+        await ExecuteAsync(connection, sql);
     }
 
     private static async Task ExecuteAsync(SqlConnection connection, string sql) {
@@ -165,13 +202,10 @@ public sealed class SqlServerContainerFixture : IAsyncLifetime {
         await command.ExecuteNonQueryAsync();
     }
 
-    private async Task<int> ReadServerMajorVersionAsync() {
-        await using var master = new SqlConnection(MasterConnectionString);
-        await master.OpenAsync();
-
-        await using var command = master.CreateCommand();
-        command.CommandText = "SELECT CONVERT(int, SERVERPROPERTY('ProductMajorVersion'))";
-        command.CommandTimeout = 120;
-        return Convert.ToInt32(await command.ExecuteScalarAsync());
+    private static async Task<bool> HasTypeAsync(SqlConnection connection, string typeName) {
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT TYPE_ID(@typeName)";
+        command.Parameters.AddWithValue("@typeName", typeName);
+        return await command.ExecuteScalarAsync() is int;
     }
 }

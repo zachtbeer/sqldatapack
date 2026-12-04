@@ -1,11 +1,12 @@
+using System.Text.Json;
 using Shouldly;
 using SqlDataPack.Internal;
 
 namespace SqlDataPack.IntegrationTests.Harness;
 
 /// <summary>
-/// Compares a table in the source database against the same table in the target database with <c>EXCEPT</c> in
-/// both directions, on the one container both databases live on. It compares whatever columns the table
+/// Compares a table in the source database against the same table in the target database using a direct
+/// connection to each. It compares whatever columns the table
 /// actually has, so a column added to a fixture later is compared too -- a hand-written column-by-column WHERE
 /// clause silently would not.
 /// </summary>
@@ -36,35 +37,15 @@ internal static class CrossDatabaseCompare {
             $"'{table}' has different columns in '{source.DatabaseName}' and '{target.DatabaseName}'.");
 
         var selectList = string.Join(", ", sourceColumns.Where(c => !ignored.Contains(c.Name)).Select(Render));
-        var sourceTable = $"{Quote(source.DatabaseName)}.{SqlDataPackIdentifier.QuoteSqlServerTable(name)}";
-        var targetTable = $"{Quote(target.DatabaseName)}.{SqlDataPackIdentifier.QuoteSqlServerTable(name)}";
-
-        var sourceRows = await source.ScalarIntAsync($"SELECT COUNT(*) FROM {sourceTable}");
-        var targetRows = await source.ScalarIntAsync($"SELECT COUNT(*) FROM {targetTable}");
-        targetRows.ShouldBe(sourceRows, $"'{table}' row count differs between '{source.DatabaseName}' and '{target.DatabaseName}'.");
-
-        var onlyInSource = await ReadDifferenceAsync(source, selectList, sourceTable, targetTable);
-        var onlyInTarget = await ReadDifferenceAsync(source, selectList, targetTable, sourceTable);
-
-        if (onlyInSource.Count > 0 || onlyInTarget.Count > 0) {
-            throw new ShouldAssertException($"""
-                                             '{table}' differs between source and target.
-                                             Rows only in source ({source.DatabaseName}): {Render(onlyInSource)}
-                                             Rows only in target ({target.DatabaseName}): {Render(onlyInTarget)}
-                                             Compared columns: {string.Join(", ", sourceNames)}
-                                             """);
-        }
+        var query = $"SELECT {selectList} FROM {SqlDataPackIdentifier.QuoteSqlServerTable(name)}";
+        var sourceRows = await ReadSortedRowsAsync(source, query);
+        var targetRows = await ReadSortedRowsAsync(target, query);
+        targetRows.ShouldBe(sourceRows, $"'{table}' differs between '{source.DatabaseName}' and '{target.DatabaseName}'. Compared columns: {string.Join(", ", sourceNames)}");
     }
 
-    private static async Task<IReadOnlyList<string>> ReadDifferenceAsync(SqlServerFixtureDatabase runner, string selectList, string left, string right) {
-        return await runner.ReadRowsAsync($"""
-                                           SELECT TOP (5) *
-                                           FROM (
-                                               SELECT {selectList} FROM {left}
-                                               EXCEPT
-                                               SELECT {selectList} FROM {right}
-                                           ) AS difference
-                                           """);
+    private static async Task<string[]> ReadSortedRowsAsync(SqlServerFixtureDatabase database, string query) {
+        var rows = await database.ReadRecordsAsync(query);
+        return rows.Select(row => JsonSerializer.Serialize(row)).Order(StringComparer.Ordinal).ToArray();
     }
 
     private static async Task<IReadOnlyList<(string Name, string TypeName)>> ReadColumnsAsync(SqlServerFixtureDatabase db, TableName name) {
@@ -79,18 +60,20 @@ internal static class CrossDatabaseCompare {
         return rows.Select(row => (row[0], row[1])).ToArray();
     }
 
-    // Types SQL Server refuses to compare with EXCEPT get a comparable rendering rather than being dropped:
-    // dropping one would be exactly the silent skip this class exists to prevent.
     private static string Render((string Name, string TypeName) column) {
         var quoted = SqlDataPackIdentifier.QuoteSqlServerName(column.Name);
 
-        return column.TypeName.ToLowerInvariant() switch {
-            "xml" or "text" or "ntext" => $"CONVERT(NVARCHAR(MAX), {quoted}) AS {quoted}",
-            "image" => $"CONVERT(VARBINARY(MAX), {quoted}) AS {quoted}",
-            "json" or "vector" => $"CONVERT(NVARCHAR(MAX), {quoted}) AS {quoted}",
-            "geography" or "geometry" or "hierarchyid" => $"{quoted}.ToString() AS {quoted}",
-            _ => quoted
+        var value = column.TypeName.ToLowerInvariant() switch {
+            "binary" or "varbinary" or "image" => $"CONVERT(VARCHAR(MAX), CONVERT(VARBINARY(MAX), {quoted}), 2)",
+            "float" or "real" => $"CONVERT(VARCHAR(MAX), {quoted}, 3)",
+            "money" or "smallmoney" => $"CONVERT(VARCHAR(MAX), {quoted}, 2)",
+            "date" or "datetime" or "datetime2" or "datetimeoffset" or "smalldatetime" or "time" => $"CONVERT(VARCHAR(MAX), {quoted}, 126)",
+            "geography" or "geometry" or "hierarchyid" => $"{quoted}.ToString()",
+            _ => $"CONVERT(NVARCHAR(MAX), {quoted})"
         };
+        // Convert on the server to preserve values that exceed CLR decimal precision.
+        // The prefix distinguishes a literal "<NULL>" from ReadRecordsAsync's NULL marker.
+        return $"N'=' + {value}";
     }
 
     private static TableName Parse(string table) {
@@ -98,15 +81,7 @@ internal static class CrossDatabaseCompare {
         return parts.Length == 2 ? new TableName(parts[0], parts[1]) : new TableName("dbo", parts[0]);
     }
 
-    private static string Quote(string identifier) {
-        return SqlDataPackIdentifier.QuoteSqlServerName(identifier);
-    }
-
     private static string Literal(string value) {
         return "N'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
-    }
-
-    private static string Render(IReadOnlyList<string> rows) {
-        return rows.Count == 0 ? "(none)" : Environment.NewLine + string.Join(Environment.NewLine, rows.Select(r => "  " + r));
     }
 }

@@ -98,9 +98,8 @@ CREATE TABLE dbo.DocumentPayloads
     PayloadXml         XML NULL
 );
 
--- Native JSON is a SQL Server 2025+ type; add it only when the engine actually has it so this
--- script still deploys cleanly on 2022.
-IF CAST(SERVERPROPERTY('ProductMajorVersion') AS INT) >= 17
+-- Add native JSON only when the database engine exposes the type.
+IF TYPE_ID('json') IS NOT NULL
     EXEC('ALTER TABLE dbo.DocumentPayloads ADD PayloadJson JSON NULL');
 
 -- Base table has no vector columns so CREATE TABLE always succeeds, including on 2022.
@@ -110,10 +109,14 @@ CREATE TABLE dbo.VectorSamples
     Label          NVARCHAR(40) NOT NULL
 );
 
--- VECTOR is a SQL Server 2025+ type, same as JSON above -- add it only when the engine has it.
--- Un-gating this (as the earlier draft did) took the whole database down on a 2022 image.
-IF CAST(SERVERPROPERTY('ProductMajorVersion') AS INT) >= 17
+-- Test the DDL directly because TYPE_ID('vector') can return NULL on Azure SQL Database.
+BEGIN TRY
     EXEC('ALTER TABLE dbo.VectorSamples ADD Embedding VECTOR(3) NULL');
+END TRY
+BEGIN CATCH
+    IF ERROR_NUMBER() NOT IN (102, 243, 2715)
+        THROW;
+END CATCH;
 
 -- float16 vectors are an opt-in preview feature; no-op quietly if the engine/edition lacks them.
 -- The two statements need separate batches: turning preview features on does not affect a

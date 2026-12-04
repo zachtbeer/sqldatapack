@@ -3,7 +3,7 @@ using Xunit;
 namespace SqlDataPack.IntegrationTests.Harness;
 
 /// <summary>
-/// Version gates for tests that need engine features the container image may not have. These skip the test
+/// Capability gates for tests that need engine features the container image may not have. These skip the test
 /// with a reason naming the image env var; a bare <c>return</c> reports green having asserted nothing, which
 /// is how a whole suite can pass on an image that cannot run half of it.
 /// <para>
@@ -12,12 +12,12 @@ namespace SqlDataPack.IntegrationTests.Harness;
 /// </para>
 /// </summary>
 internal static class Requires {
-    public static void SqlServer2025(SqlServerContainerFixture fixture) {
-        Skip.IfNot(fixture.IsSqlServer2025OrLater, Reason(fixture, "SQL Server 2025 (major version 17) or later"));
+    public static void NativeJson(SqlServerContainerFixture fixture) {
+        Skip.IfNot(fixture.SupportsNativeJson, Reason(fixture, "the native JSON type"));
     }
 
     public static void Vector(SqlServerContainerFixture fixture) {
-        Skip.IfNot(fixture.SupportsVector, Reason(fixture, "the VECTOR type (SQL Server 2025 or later)"));
+        Skip.IfNot(fixture.SupportsVector, Reason(fixture, "the VECTOR type"));
     }
 
     /// <summary>
@@ -25,10 +25,14 @@ internal static class Requires {
     /// <c>SqlServerFixtureDatabase.CreateAsync(fixture, previewFeatures: true)</c>.
     /// </summary>
     public static void VectorFloat16(SqlServerContainerFixture fixture) {
-        Skip.IfNot(fixture.SupportsVectorFloat16, Reason(fixture, "float16 vectors (SQL Server 2025 or later, PREVIEW_FEATURES = ON)"));
+        Skip.IfNot(fixture.SupportsVectorFloat16, Reason(fixture, "float16 vectors with preview features enabled"));
+    }
+
+    public static void SqlServer(SqlServerContainerFixture fixture) {
+        Skip.If(fixture.IsAzureSqlDatabase, Reason(fixture, "a SQL Server source and target"));
     }
 
     private static string Reason(SqlServerContainerFixture fixture, string requirement) {
-        return $"Requires {requirement}. Running against image '{fixture.ImageName}' (major version {fixture.ServerMajorVersion?.ToString() ?? "unknown"}); set {SqlServerContainerFixture.SqlServerImageEnvironmentVariable} to an image that has it.";
+        return $"Requires {requirement}. Running against image '{fixture.ImageName}' (engine edition {fixture.EngineEdition}, major version {fixture.ServerMajorVersion}); set {SqlServerContainerFixture.SqlServerImageEnvironmentVariable} to an image that has it.";
     }
 }

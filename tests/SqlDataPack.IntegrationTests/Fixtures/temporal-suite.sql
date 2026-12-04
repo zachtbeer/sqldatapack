@@ -108,25 +108,6 @@ CREATE TABLE dbo.Territories
     PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo)
 ) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.TerritoryHistory));
 
--- Deterministic un-suspendable pair for temporal-suspend-partial-failure: a login that is a
--- db_owner member (so it can do everything else the import needs, including suspending the
--- other four pairs) but has ALTER explicitly denied on dbo.Sectors. DENY set directly on a user
--- overrides permissions the user gets through role membership, so this fails ALTER TABLE
--- dbo.Sectors ... SET (SYSTEM_VERSIONING = OFF) -- the first statement in the suspend ceremony --
--- deterministically, with a real permission error, no lock timeout and no reliance on the test
--- connecting as anything other than this login. The partial-failure test must import over a
--- connection string authenticating as this login rather than sa. CHECK_POLICY = OFF because SQL
--- Server on Linux (the usual test-container image) can't evaluate the Windows password policy.
-IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'TemporalSuite_PartialFailureImporter')
-BEGIN
-    CREATE LOGIN TemporalSuite_PartialFailureImporter
-        WITH PASSWORD = N'P@rt1alFa!lure_2026', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF;
-END;
-
-CREATE USER TemporalSuite_PartialFailureImporter FOR LOGIN TemporalSuite_PartialFailureImporter;
-ALTER ROLE db_owner ADD MEMBER TemporalSuite_PartialFailureImporter;
-DENY ALTER ON OBJECT::dbo.Sectors TO TemporalSuite_PartialFailureImporter;
-
 -- Sixth, deliberately empty pair for temporal-restore-failure-handling: the test suspends it,
 -- drops the period, then drops ValidTo to make restore impossible. Kept separate from the five
 -- pairs above so that destructive test never touches data another test depends on.

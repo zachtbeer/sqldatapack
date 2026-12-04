@@ -99,9 +99,7 @@ public sealed class OpaquePayloadRoundTripTests {
     /// </summary>
     [SkippableFact]
     public async Task RoundTrip_NativeJsonColumn_PreservesDocumentsExactly() {
-        // Native json is the 2025 gate (SupportsNativeJson is defined as it); Requires names the image and
-        // the env var in the skip reason.
-        Requires.SqlServer2025(_fixture);
+        Requires.NativeJson(_fixture);
 
         const string jsonProjection = """
                                       SELECT PayloadName,
