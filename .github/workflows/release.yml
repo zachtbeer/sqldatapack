@@ -1,29 +1,14 @@
 name: Release
 
-# Builds and publishes one version. Push a tag and this does the rest:
-#
-#     dotnet run build/VersionGuard.cs -- 1.1.0    # prints the next two lines for you
-#     git tag -a v1.1.0 -m "v1.1.0"
-#     git push origin v1.1.0
-#
-# A preview is the same three commands with 1.1.0-preview.1. Prerelease-ness is read off
-# the version string, so there is no separate workflow for it.
-#
-# This is deliberately the only file in the repository that can reach `dotnet nuget push`,
-# which is what keeps it to a single trusted publishing policy on nuget.org. That policy
-# names release.yml and covers every trigger below. Publishing from a second workflow, or
-# calling this one with workflow_call, means a second policy and a second thing to get
-# wrong; the repository had three of those and it went badly. Add triggers here instead.
-#
-# Use the manual trigger with dry_run to rehearse against an existing tag without
-# publishing anything.
-
+# Dispatch on main with a version. Leave Dry run enabled to build and validate.
+# This file is the sole NuGet publisher and uses the protected release environment.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
+      version:
+        description: "Version without the v prefix (for example, 1.2.3 or 1.2.3-preview.1)"
+        type: string
+        required: true
       dry_run:
         description: "Build, pack and validate without publishing"
         type: boolean
@@ -37,12 +22,11 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: true
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: ${{ inputs.dry_run && format('release-dry-run-{0}', github.run_id) || 'sqldatapack-release-publish' }}
+  queue: max
   cancel-in-progress: false
 
 jobs:
-  # Everything that used to be a step in .github/AGENTS.md the maintainer had to
-  # remember. Nothing publishes unless this passes.
   guard:
     name: Version guard
     runs-on: ubuntu-latest
@@ -51,13 +35,24 @@ jobs:
     outputs:
       version: ${{ steps.guard.outputs.version }}
       prerelease: ${{ steps.guard.outputs.prerelease }}
-      publish: ${{ steps.mode.outputs.publish }}
+      previous_tag: ${{ steps.guard.outputs.previous_tag }}
+      publish: ${{ steps.guard.outputs.publish }}
+      commit: ${{ steps.guard.outputs.commit }}
 
     steps:
+      - name: Check release source
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REPOSITORY" != zachtbeer/sqldatapack || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::Run Release from main in zachtbeer/sqldatapack.'
+            echo 'Release requires a dispatch from the upstream main branch.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Full history so git describe can see the release tags.
+          ref: ${{ github.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
         with:
@@ -65,37 +60,30 @@ jobs:
             8.0.x
             10.0.x
 
-      # A tag push publishes. A manual run publishes only when dry_run is cleared, which
-      # is the rehearsal path. inputs.dry_run is empty on a tag push, so that case falls
-      # through to publishing.
-      - name: Resolve mode
-        id: mode
-        run: |
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Dry run. Nothing will be published."
-          else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      # On a tag push the version comes from the ref. On a manual run HEAD may sit on a
-      # tag pushed earlier, so fall back to describing HEAD.
-      - name: Resolve version
-        id: tag
-        run: |
-          if [ "${GITHUB_REF}" != "${GITHUB_REF#refs/tags/}" ]; then
-            tag="${GITHUB_REF#refs/tags/}"
-            echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-          elif tag=$(git describe --tags --exact-match HEAD 2>/dev/null); then
-            echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "::error::HEAD carries no tag. Tag the commit before running this workflow."
-            exit 1
-          fi
-
       - name: Check version
         id: guard
-        run: dotnet run build/VersionGuard.cs -- "${{ steps.tag.outputs.version }}"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ toJSON(inputs.dry_run) }}
+        run: |
+          # Read the version inside the step so it is not printed in the runner's
+          # environment header. Keep all whitespace for the guard to validate.
+          if ! IFS= read -r -d '' RELEASE_INPUT < <(
+            jq -ej '.inputs.version | strings | select(index("\u0000") == null) | ., "\u0000"' "$GITHUB_EVENT_PATH"
+          ); then
+            echo '::error::Release requires a version string.'
+            exit 1
+          fi
+          case "$DRY_RUN" in
+            true) publish=false ;;
+            false) publish=true ;;
+            *) echo '::error::Release requires a Boolean dry_run input.'; exit 1 ;;
+          esac
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | .tag_name' > "$RUNNER_TEMP/published-tags"
+          dotnet run build/VersionGuard.cs -- --release-input --published-tags "$RUNNER_TEMP/published-tags" -- "$RELEASE_INPUT"
+          printf 'publish=%s\ncommit=%s\n' "$publish" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   # The standalone builds, which is how most people get this: winget on Windows, a
   # direct download everywhere else. Self-contained and single file, so the target
@@ -129,6 +117,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.guard.outputs.commit }}
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
         with:
@@ -184,32 +175,47 @@ jobs:
       - name: Smoke test
         if: matrix.rid == 'win-x64' || matrix.rid == 'linux-x64' || matrix.rid == 'osx-arm64'
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.guard.outputs.version }}
         run: |
           case "${{ matrix.rid }}" in
-            win-*) ./publish/${{ matrix.rid }}/SqlDataPack.Cli.exe --version ;;
-            *)     ./publish/${{ matrix.rid }}/sqldatapack --version ;;
+            win-*) actual=$(./publish/${{ matrix.rid }}/SqlDataPack.Cli.exe --version) ;;
+            *)     actual=$(./publish/${{ matrix.rid }}/sqldatapack --version) ;;
           esac
+          actual=${actual%$'\r'}
+          if [[ "$actual" != "$EXPECTED_VERSION" && "$actual" != "$EXPECTED_VERSION+$GITHUB_SHA" ]]; then
+            echo "::error::Expected CLI version $EXPECTED_VERSION, got $actual."
+            exit 1
+          fi
 
       - name: Upload binary
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: binary-${{ matrix.rid }}
           path: ./artifacts/*
+          if-no-files-found: error
+          overwrite: true
 
-  release:
+  prepare:
+    name: Test, pack and verify candidate
     needs: [guard, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+    env:
+      RELEASE_VERSION: ${{ needs.guard.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.guard.outputs.commit }}
+      RELEASE_RUN_ID: ${{ github.run_id }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Full history so git describe can see the release tags.
-          fetch-depth: 0
+          ref: ${{ needs.guard.outputs.commit }}
+          persist-credentials: false
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
         with:
@@ -223,171 +229,224 @@ jobs:
           key: nuget-${{ hashFiles('**/*.csproj', 'Directory.Packages.props', '**/packages.lock.json') }}
           restore-keys: nuget-
 
-      # The version has to reach the build, not just the pack. Packing with --no-build
-      # and a version the build never saw produces a package whose assembly and nupkg
-      # disagree.
       - run: dotnet restore SqlDataPack.slnx --locked-mode
-      - run: dotnet build SqlDataPack.slnx -c Release --no-restore -p:Version=${{ needs.guard.outputs.version }}
-      # Unit tests only. The integration suite needs SQL Server containers and runs in
-      # ci.yml's matrix against 2017/2019/2022/2025; re-running it here would pull those
-      # images on every release.
+      - run: dotnet build SqlDataPack.slnx -c Release --no-restore -p:Version="$RELEASE_VERSION"
+      # The database integration matrix, including Azure SQL Database, runs in ci.yml.
       - run: dotnet test tests/SqlDataPack.Tests/SqlDataPack.Tests.csproj -c Release --no-build --verbosity normal
       - run: dotnet test tests/SqlDataPack.Cli.Tests/SqlDataPack.Cli.Tests.csproj -c Release --no-build --verbosity normal
 
-      # Two packages: the library, and the CLI as a dotnet global tool. SqlDataPack.Cli
-      # needs its own trusted-publishing policy on nuget.org or the push 403s after the
-      # tag is already live.
       - name: Pack
         run: |
-          dotnet pack src/SqlDataPack/SqlDataPack.csproj -c Release --no-build -o ./release-packages -p:Version=${{ needs.guard.outputs.version }}
-          dotnet pack src/SqlDataPack.Cli/SqlDataPack.Cli.csproj -c Release --no-build -o ./release-packages -p:Version=${{ needs.guard.outputs.version }}
+          dotnet pack src/SqlDataPack/SqlDataPack.csproj -c Release --no-build -o prepared/release-packages -p:Version="$RELEASE_VERSION"
+          dotnet pack src/SqlDataPack.Cli/SqlDataPack.Cli.csproj -c Release --no-build -o prepared/release-packages -p:Version="$RELEASE_VERSION"
 
-      # The version is passed into build and pack explicitly, so this asserts the
-      # artifacts on disk are the ones the tag promised before anything is published.
-      # Named rather than counted: a missing package and an unexpected extra one are
-      # both worth failing on.
-      - name: Verify package versions match the tag
+      # Use same-run IDs for the six named matrix artifacts. A retried matrix job
+      # replaces only its own RID; downstream publish retries use the prepared ID.
+      - name: Resolve binary artifacts
+        id: binary
+        shell: bash
         env:
-          EXPECTED: ${{ needs.guard.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          missing=0
-          for id in SqlDataPack SqlDataPack.Cli; do
-            if [ ! -f "./release-packages/${id}.${EXPECTED}.nupkg" ]; then
-              echo "::error::Expected ${id}.${EXPECTED}.nupkg."
-              missing=1
-            fi
-          done
-          if [ "${missing}" -ne 0 ]; then
-            echo "Pack produced:"
-            ls -1 ./release-packages/
-            exit 1
-          fi
-
-      - name: Upload packages
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: nuget-packages
-          path: |
-            ./release-packages/*.nupkg
-            ./release-packages/*.snupkg
+          ids=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
+            jq -er '[.[].artifacts[] | select(.expired == false and (.name | test("^binary-(win|linux|osx)-(x64|arm64)$")))] |
+              if length == 6 and (map(.name) | unique | length) == 6
+              then map(.id | tostring) | join(",")
+              else error("Expected one current artifact for each of six RIDs")
+              end')
+          printf 'ids=%s\n' "$ids" >> "$GITHUB_OUTPUT"
 
       - name: Download standalone binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: binary-*
-          merge-multiple: true
-          path: ./release-binaries
+          artifact-ids: ${{ steps.binary.outputs.ids }}
+          path: binary-artifacts
 
-      # winget verifies the installer against this hash, and anyone downloading by hand
-      # has nothing else to check the file against.
-      - name: Checksums
+      - name: Collect standalone binaries
+        shell: bash
         run: |
-          cd ./release-binaries
-          sha256sum * > ./SHA256SUMS
-          cat ./SHA256SUMS
-          echo '## Downloads' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat ./SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p prepared/release-binaries
+          for rid in win-x64 win-arm64 linux-x64 linux-arm64 osx-x64 osx-arm64; do
+            extension=tar.gz
+            if [[ "$rid" == win-* ]]; then extension=exe; fi
+            name="sqldatapack-$rid.$extension"
+            directory="binary-artifacts/binary-$rid"
+            shopt -s dotglob nullglob
+            files=("$directory"/*)
+            if [[ "${#files[@]}" -ne 1 || "${files[0]}" != "$directory/$name" || ! -f "${files[0]}" || -L "${files[0]}" ]]; then
+              echo "::error::Expected $name as the only artifact for $rid."
+              exit 1
+            fi
+            mv -- "${files[0]}" prepared/release-binaries/
+          done
 
-      # Attest the bytes we built, before publishing. nuget.org appends a repository
-      # signature to the published package, which changes its bytes and invalidates this
-      # attestation when verified against the nuget.org file. The attestation bundle and
-      # the exact attested nupkg are therefore attached to the GitHub release below, and
-      # the README documents verifying against that file. The standalone binaries are
-      # attested too: they are unsigned, so provenance is the only thing anyone can check.
+      - name: Generate SBOMs (CycloneDX)
+        run: |
+          dotnet tool install --global CycloneDX --version 6.2.0
+          dotnet CycloneDX src/SqlDataPack/SqlDataPack.csproj -o prepared/sbom --output-format Json --set-version "$RELEASE_VERSION"
+          mv prepared/sbom/bom.json prepared/sbom/sqldatapack-sbom.json
+          dotnet CycloneDX src/SqlDataPack.Cli/SqlDataPack.Cli.csproj -o prepared/sbom --output-format Json --set-version "$RELEASE_VERSION"
+          mv prepared/sbom/bom.json prepared/sbom/sqldatapack-cli-sbom.json
+
+      - name: Verify and summarize the release candidate
+        env:
+          PUBLISH: ${{ needs.guard.outputs.publish }}
+          PREVIOUS_TAG: ${{ needs.guard.outputs.previous_tag }}
+        run: |
+          python3 build/release_artifacts.py create prepared
+          {
+            printf '## Release candidate v%s\n\n' "$RELEASE_VERSION"
+            printf 'Commit: `%s`\n\n' "$RELEASE_COMMIT"
+            if [[ "$PUBLISH" == true ]]; then
+              printf 'Mode: Publish\n\n'
+            else
+              printf 'Mode: Dry run\n\n'
+            fi
+            printf 'Previous release: %s\n\n' "${PREVIOUS_TAG:-none}"
+            echo '### Standalone SHA-256 checksums'
+            echo '```text'
+            cat prepared/release-binaries/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified release candidate
+        id: candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: prepared/
+          if-no-files-found: error
+
+  attest:
+    name: Attest release candidate
+    needs: [guard, prepare]
+    if: needs.guard.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      artifact_id: ${{ steps.provenance.outputs.artifact-id }}
+    env:
+      RELEASE_VERSION: ${{ needs.guard.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.guard.outputs.commit }}
+      RELEASE_RUN_ID: ${{ github.run_id }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.guard.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          path: prepared
+
+      - name: Verify candidate and source before signing
+        run: |
+          python3 build/release_artifacts.py verify prepared
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$RELEASE_COMMIT" refs/remotes/origin/main; then
+            echo '::error::This release commit is no longer on upstream main.'
+            exit 1
+          fi
+
+      # NuGet repository-signs the packages on upload. Attest and attach the
+      # prepared bytes so consumers can verify them with the provenance bundle.
       - name: Attest build provenance
         id: attest
-        if: needs.guard.outputs.publish == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
-            ./release-packages/*.nupkg
-            ./release-binaries/sqldatapack-*
+            prepared/release-packages/*.nupkg
+            prepared/release-binaries/sqldatapack-*
 
-      - name: Generate SBOM (CycloneDX)
+      - name: Collect provenance bundle
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
         run: |
-          dotnet tool install --global CycloneDX --version 6.2.0
-          dotnet CycloneDX src/SqlDataPack/SqlDataPack.csproj -o ./sbom --output-format Json --set-version "${{ needs.guard.outputs.version }}"
-          dotnet CycloneDX src/SqlDataPack.Cli/SqlDataPack.Cli.csproj -o ./sbom-cli --output-format Json --set-version "${{ needs.guard.outputs.version }}"
-          mv ./sbom/bom.json ./sbom/sqldatapack-sbom.json
-          mv ./sbom-cli/bom.json ./sbom/sqldatapack-cli-sbom.json
+          mkdir provenance
+          cp -- "$BUNDLE_PATH" provenance/provenance.intoto.jsonl
 
-      # Before the pushes, not after. Generating notes calls the GitHub API and can fail;
-      # doing it afterwards means failing once the packages are already on nuget.org and
-      # cannot be taken back. Everything that can fail runs before the first push.
-      #
-      # Notes are generated from the pull requests merged since the previous tag, so a
-      # pull request title is what readers eventually see. The readable, narrative
-      # account of the project lives on the docs site and is not tied to a version.
-      # Runs on dry runs too, so a rehearsal shows exactly what the release would say.
-      - name: Generate release notes
+      - name: Upload provenance bundle
+        id: provenance
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: provenance/
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [guard, prepare, attest]
+    if: needs.guard.outputs.publish == 'true'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      RELEASE_VERSION: ${{ needs.guard.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.guard.outputs.commit }}
+      RELEASE_RUN_ID: ${{ github.run_id }}
+      RELEASE_RUN_ATTEMPT: ${{ github.run_attempt }}
+      RELEASE_PREVIOUS_TAG: ${{ needs.guard.outputs.previous_tag }}
+      RELEASE_PRERELEASE: ${{ needs.guard.outputs.prerelease }}
+      RELEASE_PREPARED_ID: ${{ needs.prepare.outputs.artifact_id }}
+      RELEASE_PROVENANCE_ID: ${{ needs.attest.outputs.artifact_id }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.guard.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          path: prepared
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.attest.outputs.artifact_id }}
+          path: provenance
+
+      - name: Stage the annotated tag and verified GitHub draft
+        id: stage
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.guard.outputs.version }}
-        run: |
-          previous=$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "v${VERSION}" | head -1)
-          if [ -n "${previous}" ]; then
-            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-              -f tag_name="v${VERSION}" -f previous_tag_name="${previous}" \
-              --jq '.body' > ./release-notes.md
-          else
-            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-              -f tag_name="v${VERSION}" --jq '.body' > ./release-notes.md
-          fi
-          echo "## Release notes for v${VERSION}" >> "$GITHUB_STEP_SUMMARY"
-          cat ./release-notes.md >> "$GITHUB_STEP_SUMMARY"
+        run: python3 build/publish-release.py stage
 
       - name: NuGet login (OIDC trusted publishing)
-        if: needs.guard.outputs.publish == 'true'
+        if: steps.stage.outputs.published == 'false'
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
         id: nuget-login
         with:
           user: ${{ vars.NUGET_USER }}
 
-      # One push per package, named rather than globbed, CLI first. A glob pushes the
-      # library first, so a refusal on the CLI would leave the library on nuget.org
-      # permanently with no CLI, no GitHub release and no winget submission. The CLI is
-      # the only push that can plausibly fail, so it goes where a failure costs nothing.
-      - name: Push the CLI to NuGet.org
-        if: needs.guard.outputs.publish == 'true'
-        run: dotnet nuget push "./release-packages/SqlDataPack.Cli.${{ needs.guard.outputs.version }}.nupkg" --source https://api.nuget.org/v3/index.json --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --skip-duplicate
-
-      - name: Push the library to NuGet.org
-        if: needs.guard.outputs.publish == 'true'
-        run: dotnet nuget push "./release-packages/SqlDataPack.${{ needs.guard.outputs.version }}.nupkg" --source https://api.nuget.org/v3/index.json --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --skip-duplicate
-
-      # Symbols stay a glob: a failed snupkg push does not half-release anything.
-      - name: Push symbols to NuGet.org
-        if: needs.guard.outputs.publish == 'true'
-        run: dotnet nuget push "./release-packages/*.snupkg" --source https://api.nuget.org/v3/index.json --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --skip-duplicate
-
-      # Prereleases are marked as such, so a preview does not display as
-      # "Latest" on the releases page.
-      - name: Create GitHub Release
-        if: needs.guard.outputs.publish == 'true'
+      - name: Push packages and publish the GitHub release
+        if: steps.stage.outputs.published == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.guard.outputs.version }}
-        run: |
-          cp "${{ steps.attest.outputs.bundle-path }}" ./release-packages/provenance.intoto.jsonl
-          gh release create "v${VERSION}" \
-            ./release-packages/*.nupkg \
-            ./release-binaries/sqldatapack-* \
-            ./release-binaries/SHA256SUMS \
-            ./sbom/sqldatapack-sbom.json \
-            ./sbom/sqldatapack-cli-sbom.json \
-            ./release-packages/provenance.intoto.jsonl \
-            -t "v${VERSION}" \
-            --notes-file ./release-notes.md \
-            ${{ needs.guard.outputs.prerelease == 'true' && '--prerelease' || '--latest' }}
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: python3 build/publish-release.py publish
 
   # winget is the channel most people will actually use, so this runs on every stable
   # release. The first submission has to be done by hand -- microsoft/winget-pkgs reviews
   # a new package identifier before it accepts automated updates -- and the manifests to
   # copy for it live in build/winget/.
   #
-  # Needs WINGET_TOKEN: a PAT with public_repo scope on an account that has forked
+  # Needs the release environment's WINGET_TOKEN: a PAT with public_repo scope on an account that has forked
   # microsoft/winget-pkgs. Set the WINGET_PACKAGE_LIVE repository variable to true at the
   # same time, once the hand-submitted manifest has merged. Until then this skips with a
   # warning, because wingetcreate cannot update an identifier winget-pkgs has never seen.
@@ -398,6 +457,7 @@ jobs:
     name: Submit winget manifest
     needs: [guard, release]
     if: needs.guard.outputs.publish == 'true' && needs.guard.outputs.prerelease != 'true'
+    environment: release
     runs-on: windows-latest
     timeout-minutes: 15
 
