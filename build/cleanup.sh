@@ -25,7 +25,9 @@ while IFS= read -r project; do
   project=${project%$'\r'}
   projects+=("$project")
 done < <(dotnet sln SqlDataPack.slnx list | tail -n +3)
-dotnet sln "$sln" add "${projects[@]}" >/dev/null
+# The source solution already lists every project. Recursive reference discovery
+# can add a project through a reference before its explicit path is processed.
+dotnet sln "$sln" add --include-references=false "${projects[@]}" >/dev/null
 
 args=(cleanupcode "$sln" --profile="Built-in: Reformat Code" --verbosity=WARN)
 if [ "$#" -gt 0 ]; then
