@@ -68,6 +68,8 @@ internal sealed class PublishedCliHarness {
 
         startInfo.ArgumentList.Add("publish");
         startInfo.ArgumentList.Add(project);
+        // Build workers can inherit the redirected output pipes and keep them open after publish exits.
+        startInfo.ArgumentList.Add("--disable-build-servers");
         startInfo.ArgumentList.Add("-c");
         startInfo.ArgumentList.Add("Release");
         startInfo.ArgumentList.Add("-r");
@@ -113,25 +115,35 @@ internal sealed class PublishedCliHarness {
         using var process = new Process { StartInfo = startInfo };
         process.Start();
 
-        Task<string> standardOutput = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        Task<string> standardError = process.StandardError.ReadToEndAsync(cancellationToken);
-
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(timeout);
+        using var outputReader = process.StandardOutput;
+        using var errorReader = process.StandardError;
+        Task<string> standardOutput = outputReader.ReadToEndAsync(timeoutSource.Token);
+        Task<string> standardError = errorReader.ReadToEndAsync(timeoutSource.Token);
 
         try {
             await process.WaitForExitAsync(timeoutSource.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
-            process.Kill(entireProcessTree: true);
-            throw new TimeoutException($"'{startInfo.FileName}' did not exit within {timeout}.");
+            if (!process.HasExited) {
+                process.Kill(entireProcessTree: true);
+            }
+
+            throw new TimeoutException($"{operation} did not exit within {timeout}.");
         }
 
         _output.WriteLine("{0} exited in {1:c} (code {2})", operation, elapsed.Elapsed, process.ExitCode);
         var outputDrain = Stopwatch.StartNew();
-        var result = new CliRunResult(process.ExitCode, await standardOutput, await standardError);
-        _output.WriteLine("{0} output collected in {1:c}", operation, outputDrain.Elapsed);
-        return result;
+        try {
+            // Process exit and EOF are separate when a descendant holds a pipe open.
+            var output = await Task.WhenAll(standardOutput, standardError).WaitAsync(timeoutSource.Token);
+            _output.WriteLine("{0} output collected in {1:c}", operation, outputDrain.Elapsed);
+            return new CliRunResult(process.ExitCode, output[0], output[1]);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) {
+            throw new TimeoutException($"{operation} exited with code {process.ExitCode}, but its output did not close within the {timeout} command timeout.");
+        }
     }
 
     /// <summary>
