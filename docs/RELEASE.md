@@ -1,94 +1,49 @@
 # Cutting a Release
 
-Push a tag. That is the whole process.
+In the upstream GitHub repository, open **Actions → Release → Run workflow** and select `main`. Enter the version, such as `1.0.0-preview.1` or `1.0.0`, without a leading `v`. **Dry run** (`dry_run`) is checked by default. Leave it checked to rehearse, or clear it to publish the intended version. Use the run summary to confirm the version, source commit, mode, and results.
 
-```
-dotnet run build/VersionGuard.cs -- 1.1.0
-git tag -a v1.1.0 -m "v1.1.0"
-git push origin v1.1.0
-```
+The workflow uses the exact `main` commit selected at dispatch. Merging a PR and pushing a tag do not start a release. The library and CLI share one version. The guard requires a canonical NuGet version without build metadata that sorts above both published package versions and any completed GitHub release.
 
-`VersionGuard` prints those last two lines for you when its checks pass, so in practice you run the first command and paste what it gives you.
+## Dry run
 
-Nothing else publishes. `release.yml` is the only workflow in the repository that can reach `dotnet nuget push`, and a merge to `main` never releases anything.
+The rehearsal runs unit tests and verifies six standalone builds (`win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, and `osx-arm64`). It packs `SqlDataPack` and `SqlDataPack.Cli` with their expected symbol packages and produces two SBOMs, `SHA256SUMS`, and a manifest with file digests. Download the prepared candidate from the run's Actions artifacts. The run summary records the dispatch SHA and checksums.
 
-## What the tag starts
+Dry runs schedule only read-only jobs. They skip the deployment environment, tag creation, GitHub release and generated release notes, provenance attestation, NuGet login and pushes, and winget submission. A successful dry run verifies the candidate build and packaging. The production NuGet credential is exercised during an intended publish.
 
-`release.yml` runs one guard job, then six standalone builds, then everything else:
+## Publishing
 
-1. **Guard.** `build/VersionGuard.cs` again, in CI this time, including the check that the tag is on `HEAD`.
-2. **Binaries.** `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, each self-contained and asserted to be exactly one file, each smoke-tested where the runner can execute what it built.
-3. **Publish.** Build, unit tests, pack both packages, verify the packed versions match the tag, checksums, provenance attestation, SBOMs, release notes, then push to nuget.org and create the GitHub release with the binaries, `SHA256SUMS` and SBOMs attached.
+The workflow checks that the selected commit remains reachable from upstream `main`. It verifies and attests the prepared files, then creates an annotated `v<version>` tag pointing to that exact commit. The tag and GitHub draft record the source SHA, run ID, and the immutable candidate and provenance artifact IDs and their digests. The workflow stages and verifies the GitHub release assets before pushing to NuGet. It pushes the CLI first, then the library, then the symbol packages, and publishes the draft after the pushes succeed.
 
-The order matters: everything that can fail runs before the first `dotnet nuget push`. A nuget version cannot be taken back, so nothing reaches it until the rest has already worked.
+GitHub generates release notes during publishing, using the highest lower published version reachable from the selected commit when one exists. The notes use PR titles, so make the title clear to release readers. The narrative [changelog](../website/docs/changelog.md) deploys with the docs site independently of the release. [GitHub release notes API](https://docs.github.com/en/rest/releases/releases#generate-release-notes-content-for-a-release)
 
-## Previews
+A prerelease is marked as such on GitHub, leaves **Latest** unchanged, and skips winget. Install a CLI preview with `dotnet tool install -g SqlDataPack.Cli --prerelease`. A stable release becomes **Latest** if it is the first stable release or is newer than the current latest stable release. Winget runs after a stable release publishes. For the first winget release, submit the [manifests](../build/winget/) by hand. After they merge, configure `WINGET_TOKEN` as a secret in the `release` environment and set `WINGET_PACKAGE_LIVE` to `true` to enable automated updates.
 
-Same three commands, with a prerelease version:
+## Recovering a failed publish
 
-```
-dotnet run build/VersionGuard.cs -- 1.1.0-preview.1
-git tag -a v1.1.0-preview.1 -m "v1.1.0-preview.1"
-git push origin v1.1.0-preview.1
-```
+Open the original run and choose **Re-run failed jobs**. If preparation and attestation succeeded, the publishing job downloads those original artifacts by immutable ID. It resumes an existing tag or draft only if the recorded owner, exact commit, artifact IDs, and digests match. A new dispatch or a full rerun that produces new artifact IDs cannot take over the reserved version. [GitHub rerun instructions](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
-There is no separate preview workflow. `release.yml` reads the prerelease part off the version string, marks the GitHub release as a prerelease so it does not show as "Latest", and skips the winget submission.
+- If the run failed before NuGet received anything, retry it to finish the existing candidate. If the source must change, first confirm that neither package landed and that the staged draft and tag belong to the failed run. A maintainer can then remove that draft and tag before dispatching again. An occupied tag or unrelated draft must be inspected before any cleanup.
+- If either NuGet package landed, keep the tag and recover with the original candidate. On retry, the workflow accepts a duplicate package only after verifying the NuGet signature and that its package ID, version, and archive contents match. If the workflow reports an unverified package conflict, a symbol conflict without a confirmed original push, or a mismatched GitHub asset, inspect the exact package, tag, and draft before proceeding. Do the same if the retry is unavailable or its artifacts expired. [NuGet package signing](https://learn.microsoft.com/en-us/nuget/reference/signed-packages-reference)
+- Resolve an earlier draft created by release automation before publishing another version. An unpublished draft can represent a partial NuGet publish.
+- If only winget failed, use **Re-run failed jobs** on that run after fixing the winget failure. The release stays published.
+- If a published version is wrong, unlist it and publish a higher version. Published NuGet versions cannot be reused.
 
-A preview of the CLI installs with `dotnet tool install -g SqlDataPack.Cli --prerelease`. Previews are not published to winget.
+## Cutover and trusted publishing
 
-## Rehearsing
+Opening the implementation PR requires no settings changes. Coordinate the merge and the existing NuGet policy update in one maintenance window after confirming no release is in flight. Use a single GitHub environment named `release` and configure its deployment rule to allow only the branch `main`. Confirm that upstream `main` blocks deletion and force pushes, and check that the effective tag rules allow the built-in Actions token to create release tags. If winget is already active, move its token into the `release` environment. Verify its new scope before removing the repository-scoped secret. Upstream writers can dispatch the workflow. The default setup has no additional environment reviewer requirement. [Manual workflow permissions](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow) · [Environment protection](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
 
-**Actions → Release → Run workflow** with `dry_run` ticked. It builds, tests, packs and validates against an existing tag and publishes nothing.
-
-`dry_run` stops before the nuget push, so it proves the build and the packaging but not the push itself. It cannot tell you whether nuget.org will accept a credential.
-
-## Picking the number
-
-You pick it. The library and the CLI release in lockstep off one tag and one version, so there is no way to ship a CLI fix without also publishing the library at that version. That is deliberate. A CLI-only change still cuts a library version that contains nothing new, which is cheaper than two version lines that drift apart.
-
-`VersionGuard` will not let you publish a version that sorts at or below something already on nuget.org, and it checks both `SqlDataPack` and `SqlDataPack.Cli`. Do not reason about prerelease ordering by hand; let the guard decide.
-
-## The release notes
-
-Generated from the pull requests since the previous tag, so your pull request title is what readers see. Write it for a reader.
-
-The readable account of the project is `website/docs/changelog.md`, which deploys with the docs site and is not tied to a version. Edit it whenever you like. `CHANGELOG.md` at the repository root points at both and holds nothing else.
-
-## Trusted publishing
-
-nuget.org authenticates the workflow, not a stored key, so there is nothing to rotate. It needs exactly one policy:
+Edit the existing NuGet trusted publishing policy to require the environment. Keep the repository, workflow file, and package scopes.
 
 | Field | Value |
 | --- | --- |
 | Repository Owner | `zachtbeer` |
 | Repository | `sqldatapack` |
 | Workflow File | `release.yml` |
-| Environment | empty |
-| Scopes | publish new packages and publish new versions, glob `SqlDataPack*` |
+| Environment | `release` |
+| Scopes | Publish new packages and new versions matching `SqlDataPack*` |
 
-One policy because one file publishes. If you ever add a second workflow that pushes to nuget.org, or call this one with `workflow_call`, that is a second policy and a second thing to keep pointed at the right file. The repository had three of those and every one of them was misconfigured at some point. Add a trigger to `release.yml` instead.
+NuGet treats the period literally, so `SqlDataPack.*` would miss the library. [NuGet trusted publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing)
 
-The glob is `SqlDataPack*`, not `SqlDataPack.*`: nuget treats the period literally, so the dotted form matches `SqlDataPack.Cli` but misses the bare `SqlDataPack`.
+Review ordinary CI, including the Azure SQL Database jobs on .NET 8 and .NET 10 and the SQL Server 2022 .NET 10 job that runs `SingleFileCliTests`. After the cutover, run the upstream dry run with an available version. Check that it produces the candidate without creating a tag, GitHub release, NuGet version, or winget PR. Use the first intended release as the production smoke test. Check that the annotated tag peels to the dispatch SHA, both NuGet packages and the expected symbols landed, the GitHub assets and release flags are correct, and winget behaved as configured.
 
-## When it goes wrong
-
-**Failed before any nuget push.** The common case: build, tests, binaries, SBOM, attestation, notes. Nothing is burned. Delete the tag, fix, re-tag the same version:
-
-```
-git push origin :refs/tags/v1.1.0
-git tag -d v1.1.0
-```
-
-**Failed after a nuget push.** That version is gone on whichever package ids made it through. Do not delete the tag. Re-run the failed jobs against the same tag:
-
-```
-gh run rerun <run-id> --failed
-```
-
-`--skip-duplicate` makes the already-published pushes no-ops, the failed push retries, and the GitHub release gets created. Use `gh run rerun` rather than a fresh manual run: a manual run resolves the version by describing `HEAD` on a branch, which only works if that branch's `HEAD` happens to be the tagged commit.
-
-**One package published and the other did not.** The pushes are separate steps with the CLI first, so this means the CLI landed and the library did not. Re-run as above. `VersionGuard` checks both ids, so it will refuse to reuse that version on a later tag.
-
-**The packed version does not match the tag.** `release.yml` asserts this and stops before publishing. The version is passed into both `dotnet build` and `dotnet pack`, so a mismatch means one of those lost its `-p:Version=`.
-
-**A published version is wrong.** nuget.org supports no permanent deletion. Unlist it, then publish the version you meant next. You cannot reuse or undercut the number.
+If cutover fails before publication, pause new releases and revert the workflow through the usual PR process if needed. Keep the NuGet policy bound to the `release` environment while investigating. Once a package reaches NuGet, use the original run's recovery path.

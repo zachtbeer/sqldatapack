@@ -13,9 +13,8 @@
 
   <!--
     No project holds a <Version>. An ordinary build produces 1.0.0, which is a
-    placeholder rather than a real version. At release time publish.yml computes the
-    version from the last tag and the semver: label on the merged pull request, and
-    passes it into both build and pack. See docs/RELEASE.md.
+    placeholder rather than a real version. The Release workflow passes the selected
+    version into both build and pack. See docs/RELEASE.md.
   -->
 
   <ItemGroup>

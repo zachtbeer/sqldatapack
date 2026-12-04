@@ -7,37 +7,21 @@ Scope: everything under `.github/`. The repository-wide rules in the root [AGENT
 | File | Trigger | What it does |
 | --- | --- | --- |
 | `ci.yml` | push/PR to `main` | Formatting gate, build, test matrix. |
-| `release.yml` | push of a `v*` tag, manual | Validates the version, builds the six standalone binaries, tests, packs, attests, pushes to NuGet.org, creates a GitHub release, submits the winget manifest. |
+| `release.yml` | Manual on upstream `main` | Validates the version, prepares six standalone builds and both NuGet packages, and publishes when **Dry run** is cleared. |
 | `codeql.yml` | push to `main`, weekly | CodeQL analysis for C#. |
 | `docs.yml` | push/PR to `main` | Builds the docs site; deploys it on `main`. |
 | `fuzz.yml` | nightly, manual | Property-based fuzzing of the untrusted-input surface. |
 | `scorecard.yml` | weekly, branch protection changes | OpenSSF Scorecard. |
 
-`release.yml` is the only file that can reach `dotnet nuget push`, and that is a constraint to preserve, not an accident. nuget.org trusted publishing authenticates a workflow file, so one publishing file means one policy. A second publishing workflow, or reaching this one through `workflow_call`, means another policy and another thing to keep pointed at the right file. The repository previously had three and every one of them was misconfigured at some point. Add a trigger to `release.yml` rather than a workflow beside it.
+Keep `release.yml` as the sole NuGet publishing workflow. The trusted publishing policy names this file and requires the `release` environment, which allows only the branch `main`. The workflow uses `workflow_dispatch`. Merges, PRs, and tag pushes do not start releases. See [the release runbook](../docs/RELEASE.md).
 
-A merge to `main` publishes nothing.
+## Release version and source
 
-## The version comes from the tag
+The required version input has no leading `v`. `build/VersionGuard.cs` checks the version against both NuGet packages, and the workflow checks completed GitHub releases. Pass the validated version to both build and pack so assemblies and packages agree. Local builds use the placeholder `1.0.0`.
 
-Nothing passes a version into an ordinary build, and no csproj holds a `<Version>`. Local builds produce `1.0.0`, which is a placeholder and not a real version.
+Use the dispatch SHA through preparation and publishing. Keep the standalone builds, unit tests, package checks, SBOMs, and digests in read-only jobs. Dry runs stop with the prepared Actions artifact. The database integration matrix stays in `ci.yml`.
 
-At release time the version is read off the tag and passed into both `dotnet build` and `dotnet pack`. It has to reach the build as well as the pack: packing with `--no-build` and a version the build never saw produces a package whose assembly and nupkg disagree.
-
-`build/VersionGuard.cs` runs before the tag is pushed and again in CI. It checks the SemVer form, that the version sorts strictly above everything published for both package ids, and that the tag is on `HEAD`. Do not reason about prerelease ordering by hand; let the guard decide.
-
-```bash
-dotnet run build/VersionGuard.cs -- 1.1.0
-git tag -a v1.1.0 -m "v1.1.0"
-git push origin v1.1.0
-```
-
-A preview is the same, with a prerelease version. `release.yml` derives prerelease-ness from the string, marks the GitHub release accordingly, and skips winget.
-
-Everything that can fail runs before the first `dotnet nuget push`. Keep it that way when adding steps: a failed step after a push leaves a version on nuget.org that cannot be taken back.
-
-To rehearse without publishing, run `release.yml` manually with `dry_run` set. It builds, packs, validates and prints the release notes, and skips every publish step. It cannot tell you whether nuget.org will accept the credential, because it stops before the login.
-
-Full history matters in `release.yml`, which reads tags. It checks out with `fetch-depth: 0` for that reason. No other job needs it.
+Publishing verifies the exact candidate and provenance artifact IDs, the commit's ancestry on upstream `main`, and the annotated tag and draft ownership. Generate notes and verify draft assets before pushing either NuGet package. Keep write privileges confined to the publishing jobs that need them. Recover a partial release through the original run's **Re-run failed jobs** so it uses the same files.
 
 ## API compatibility
 

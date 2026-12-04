@@ -96,6 +96,12 @@ jobs:
       - run: dotnet build SqlDataPack.slnx -c Release --no-restore
       - run: dotnet test tests/SqlDataPack.Tests/SqlDataPack.Tests.csproj -c Release --no-build --verbosity normal
       - run: dotnet test tests/SqlDataPack.Cli.Tests/SqlDataPack.Cli.Tests.csproj -c Release --no-build --verbosity normal
+      - name: Test release tooling
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          dotnet test build/tests/VersionGuard.Tests.csproj -c Release --verbosity normal
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s build/tests
+
       # Both packages, so a change that breaks packing the tool is caught here rather
       # than on a release.
       - if: matrix.os == 'ubuntu-latest'

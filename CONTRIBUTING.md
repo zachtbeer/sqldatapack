@@ -40,9 +40,9 @@ Restore uses lock files with `--locked-mode` in CI, so after any version change 
 
 The version is not written down anywhere. No project file carries a `<Version>`, so a local build produces `1.0.0`, which is a placeholder rather than a real version. That is expected and nothing depends on it.
 
-The real version comes from a git tag. Merging your pull request publishes nothing; a maintainer pushes a `v*` tag when there is something worth releasing, and that tag is what builds and publishes.
+A release uses the version entered in the manual Release workflow on `main`. The workflow creates the corresponding tag when it publishes. Merging a pull request or pushing a tag does not start a release.
 
-The library and the CLI ship in lockstep off one tag, so `SqlDataPack` and `SqlDataPack.Cli` always carry the same version. There is no nightly or per-commit feed. See [docs/RELEASE.md](docs/RELEASE.md).
+`SqlDataPack` and `SqlDataPack.Cli` always ship at the same version. See [the release runbook](docs/RELEASE.md).
 
 ## API Compatibility
 
@@ -50,15 +50,7 @@ The library and the CLI ship in lockstep off one tag, so `SqlDataPack` and `SqlD
 
 ## Releasing
 
-Maintainers only. The tag is the version, and pushing it publishes:
-
-```bash
-dotnet run build/VersionGuard.cs -- 1.0.0   # tells you what is missing
-git tag -a v1.0.0 -m "v1.0.0"
-git push origin v1.0.0
-```
-
-`build/VersionGuard.cs` runs the same checks as the Release workflow, so a version that passes locally will publish. Full checklist in [docs/RELEASE.md](docs/RELEASE.md).
+In upstream GitHub, open **Actions → Release → Run workflow**, choose `main`, and enter a version without the leading `v`. Leave **Dry run** checked to build and validate the candidate. Clear it when publishing the intended version. See [the release runbook](docs/RELEASE.md) for publishing and recovery.
 
 ## Tests
 
