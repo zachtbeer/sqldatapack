@@ -16,11 +16,6 @@ namespace SqlDataPack.IntegrationTests.Tests;
 public sealed class TemporalSuspendFailureTests {
     private const string Fixture = "temporal-suite.sql";
 
-    // Created by temporal-suite.sql: db_owner with ALTER denied on dbo.Sectors. A DENY does nothing when the
-    // connection is sa, so the partial-failure test has to authenticate as this login or it proves nothing.
-    private const string RestrictedLogin = "TemporalSuite_PartialFailureImporter";
-    private const string RestrictedPassword = "P@rt1alFa!lure_2026";
-
     private readonly SqlServerContainerFixture _fixture;
 
     public TemporalSuspendFailureTests(SqlServerContainerFixture fixture) {
@@ -165,8 +160,8 @@ public sealed class TemporalSuspendFailureTests {
         await TargetSchemaScripts.ApplySourceSchemaUnseededAsync(target, Fixture);
 
         // dbo.Sectors is third in the suspend walk, so pairs 1-2 are already suspended when it fails and pairs
-        // 4-5 are never reached. The DENY only bites for this login, not for sa.
-        var restricted = _fixture.ConnectionStringFor(target, RestrictedLogin, RestrictedPassword);
+        // 4-5 are never reached. Connect as a db_owner with ALTER explicitly denied on this table.
+        var restricted = await _fixture.CreateRestrictedPrincipalAsync(target, ["DENY ALTER ON OBJECT::dbo.Sectors TO {principal}"]);
 
         // SuspendAsync runs inside the try/catch that calls TryRestoreBestEffortAsync, so the permission
         // failure on dbo.Sectors is caught, the best-effort restore runs for pairs already suspended, and

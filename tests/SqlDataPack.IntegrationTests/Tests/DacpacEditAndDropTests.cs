@@ -88,8 +88,9 @@ public sealed class DacpacEditAndDropTests {
         }
     }
 
-    [Fact]
+    [SkippableFact]
     public async Task Deploy_PartialContainmentSource_StripsContainmentAndDeploysToNonContainedTarget() {
+        Requires.SqlServer(_fixture);
         await using var source = await SqlServerFixtureDatabase.CreateContainedAsync(_fixture);
         await source.ExecuteSqlAsync(SqlScriptLoader.LoadEmbeddedScript("azure-partial-containment.sql"));
         await using var target = await SqlServerFixtureDatabase.CreateAsync(_fixture);
@@ -97,8 +98,8 @@ public sealed class DacpacEditAndDropTests {
 
         await new SqlDataPackExporter().ExportAsync(source.ConnectionString, sqlite.FilePath, DatabaseScopeExportOptions());
 
-        // Nothing in a container reports EngineEdition 5, so the source platform stamp is the one input to
-        // the rewrite decision a test has to fake. Everything downstream of it is real: the strip runs on the
+        // This SQL Server source reports an on-prem edition, so restamp the extract to exercise the rewrite.
+        // Everything downstream of the stamp is real: the strip runs on the
         // real extract, the repacked archive still has to satisfy DacPackage.Load's Origin.xml checksum, and
         // DacFx deploys what comes out.
         await StampSourceEngineEditionAsync(sqlite, AzureSqlDatabaseEngineEdition);

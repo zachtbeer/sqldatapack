@@ -131,8 +131,7 @@ public sealed class PackageManifestAndFileTests {
         manifest.Warnings.ShouldContain(w => w.Contains("sysdiagrams", StringComparison.Ordinal));
         manifest.ContainsDacpac.ShouldBeTrue();
         manifest.DacpacSchemaScope.ShouldBe(DacpacSchemaScope.SelectedExportTables);
-        manifest.SourceEngineEdition.ShouldNotBeNull();
-        manifest.SourceEngineEdition!.Value.ShouldBeGreaterThan(0);
+        manifest.SourceEngineEdition.ShouldBe(_fixture.EngineEdition);
 
         manifest.Tables.Select(t => t.FullName).Order(StringComparer.Ordinal).ShouldBe(manifest.ImportOrder.Order(StringComparer.Ordinal));
         manifest.Tables.Sum(t => t.ExportedRowCount).ShouldBe(result.RowCount);

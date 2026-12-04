@@ -7,7 +7,7 @@ This page describes what the current pre-release of SqlDataPack targets, tests, 
 
 ## Summary
 
-SqlDataPack supports .NET `net8.0` and `net10.0`, exports SQL Server table data into a versioned local package, and imports that package back into prepared SQL Server tables.
+SqlDataPack supports .NET `net8.0` and `net10.0`. It exports table data from SQL Server and Azure SQL Database into a versioned local package and imports that package into prepared tables.
 
 It does not try to replace SQL Server backup/restore, replication, incremental sync, merge/upsert workflows, or unrestricted schema migration.
 
@@ -18,18 +18,17 @@ It does not try to replace SQL Server backup/restore, replication, incremental s
 | Target frameworks | `net8.0`, `net10.0` |
 | Package type | .NET class library |
 | Primary package manager | NuGet |
-| Test coverage | Unit, fuzz, and SQL Server integration suites run against both target frameworks |
+| Test coverage | Unit, fuzz, and database integration suites run against both target frameworks |
 
-## SQL Server
+## SQL Server and Azure SQL Database
 
 | Area | Support |
 | --- | --- |
-| Integration test target | SQL Server in Testcontainers |
-| CI database coverage | Docker-backed SQL Server integration tests run in the `integration` job of `.github/workflows/ci.yml` on `ubuntu-latest` |
+| SQL Server | 2017, 2019, 2022, and 2025 Linux container images |
+| Azure SQL Database | Microsoft's public-preview Azure SQL Database container |
+| CI database coverage | Each database engine runs in Testcontainers on `ubuntu-latest` with both `net8.0` and `net10.0` |
 | Expected compatibility | SQL Server versions that support the system catalog and `sys.dm_db_partition_stats` queries used by export planning |
 | Older SQL Server note | Table size estimates are expected to work through `sys.dm_db_partition_stats`; if permissions block those estimates, export falls back with a warning and still copies rows |
-
-SqlDataPack validates behavior against the SQL Server container used by the integration test suite. Test other SQL Server versions in your own environment before relying on them.
 
 ## Operating Systems
 
@@ -37,7 +36,7 @@ SqlDataPack validates behavior against the SQL Server container used by the inte
 | --- | --- |
 | CI OS | `ubuntu-latest` |
 | Local development | macOS, Linux, or Windows with supported .NET SDKs |
-| Integration tests | Require Docker and enough memory to start SQL Server |
+| Integration tests | Require Docker and enough memory to start the selected database container |
 
 ## SQLite Files
 
