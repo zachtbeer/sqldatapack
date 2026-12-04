@@ -235,7 +235,7 @@ jobs:
           SQLDATAPACK_SQLSERVER_IMAGE: ${{ matrix.image }}
         run: |
           if [ "${{ matrix.tfm }}" = "net10.0" ] && [ "${{ matrix.sqlserver }}" = "2022" ]; then
-            dotnet test tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj -c Release --no-build -f ${{ matrix.tfm }} --verbosity normal
+            dotnet test tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj -c Release --no-build -f ${{ matrix.tfm }} --logger "console;verbosity=normal" -- xUnit.ShowLiveOutput=true
           else
             dotnet test tests/SqlDataPack.IntegrationTests/SqlDataPack.IntegrationTests.csproj -c Release --no-build -f ${{ matrix.tfm }} --verbosity normal --filter "FullyQualifiedName!~SingleFileCliTests"
           fi

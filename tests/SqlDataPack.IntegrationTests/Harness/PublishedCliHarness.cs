@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Xunit.Abstractions;
 
 namespace SqlDataPack.IntegrationTests.Harness;
 
@@ -16,15 +17,20 @@ namespace SqlDataPack.IntegrationTests.Harness;
 /// SqlDataPack.Cli.csproj is what prevents it.
 /// </para>
 /// <para>
-/// The publish takes a minute or so and is done once per test run.
+/// The publish is done once per test run.
 /// </para>
 /// </summary>
-internal static class PublishedCliHarness {
+internal sealed class PublishedCliHarness {
     private static readonly SemaphoreSlim PublishGate = new(1, 1);
     private static string? publishedExecutablePath;
     private static string? publishOutputDirectory;
+    private readonly ITestOutputHelper _output;
 
-    public static async Task<string> GetExecutableAsync(CancellationToken cancellationToken = default) {
+    public PublishedCliHarness(ITestOutputHelper output) {
+        _output = output;
+    }
+
+    private async Task<string> GetExecutableAsync(CancellationToken cancellationToken) {
         if (publishedExecutablePath is not null) {
             return publishedExecutablePath;
         }
@@ -43,12 +49,12 @@ internal static class PublishedCliHarness {
     /// The directory the single-file build was published into, so a test can assert that it really
     /// is one file.
     /// </summary>
-    public static async Task<string> GetOutputDirectoryAsync(CancellationToken cancellationToken = default) {
+    public async Task<string> GetOutputDirectoryAsync(CancellationToken cancellationToken = default) {
         await GetExecutableAsync(cancellationToken);
         return publishOutputDirectory!;
     }
 
-    private static async Task<string> PublishAsync(CancellationToken cancellationToken) {
+    private async Task<string> PublishAsync(CancellationToken cancellationToken) {
         string repositoryRoot = FindRepositoryRoot();
         string project = Path.Combine(repositoryRoot, "src", "SqlDataPack.Cli", "SqlDataPack.Cli.csproj");
         string output = Path.Combine(Path.GetTempPath(), $"zsdp-cli-{Guid.NewGuid():N}");
@@ -71,7 +77,7 @@ internal static class PublishedCliHarness {
         startInfo.ArgumentList.Add("-o");
         startInfo.ArgumentList.Add(output);
 
-        CliRunResult publish = await RunAsync(startInfo, TimeSpan.FromMinutes(10), cancellationToken);
+        CliRunResult publish = await RunAsync("dotnet publish", startInfo, TimeSpan.FromMinutes(10), cancellationToken);
         if (publish.ExitCode != 0) {
             throw new InvalidOperationException($"Publishing the CLI failed with exit code {publish.ExitCode}.{Environment.NewLine}{publish.StandardOutput}{Environment.NewLine}{publish.StandardError}");
         }
@@ -85,7 +91,7 @@ internal static class PublishedCliHarness {
         return executable;
     }
 
-    public static async Task<CliRunResult> RunAsync(IEnumerable<string> arguments, CancellationToken cancellationToken = default) {
+    public async Task<CliRunResult> RunAsync(string operation, IEnumerable<string> arguments, CancellationToken cancellationToken = default) {
         string executable = await GetExecutableAsync(cancellationToken);
 
         var startInfo = new ProcessStartInfo(executable) {
@@ -98,10 +104,12 @@ internal static class PublishedCliHarness {
             startInfo.ArgumentList.Add(argument);
         }
 
-        return await RunAsync(startInfo, TimeSpan.FromMinutes(10), cancellationToken);
+        return await RunAsync(operation, startInfo, TimeSpan.FromMinutes(10), cancellationToken);
     }
 
-    private static async Task<CliRunResult> RunAsync(ProcessStartInfo startInfo, TimeSpan timeout, CancellationToken cancellationToken) {
+    private async Task<CliRunResult> RunAsync(string operation, ProcessStartInfo startInfo, TimeSpan timeout, CancellationToken cancellationToken) {
+        _output.WriteLine("{0} started", operation);
+        var elapsed = Stopwatch.StartNew();
         using var process = new Process { StartInfo = startInfo };
         process.Start();
 
@@ -119,7 +127,11 @@ internal static class PublishedCliHarness {
             throw new TimeoutException($"'{startInfo.FileName}' did not exit within {timeout}.");
         }
 
-        return new CliRunResult(process.ExitCode, await standardOutput, await standardError);
+        _output.WriteLine("{0} exited in {1:c} (code {2})", operation, elapsed.Elapsed, process.ExitCode);
+        var outputDrain = Stopwatch.StartNew();
+        var result = new CliRunResult(process.ExitCode, await standardOutput, await standardError);
+        _output.WriteLine("{0} output collected in {1:c}", operation, outputDrain.Elapsed);
+        return result;
     }
 
     /// <summary>
