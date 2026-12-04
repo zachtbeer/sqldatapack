@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -276,6 +277,19 @@ class Publisher:
     def release(self):
         return select_release(self.api("releases?per_page=100", pages=True), self.tag)
 
+    def wait_for_created_draft(self):
+        # GitHub can acknowledge creation before the draft appears in its release list.
+        for delay in (0, 1, 2, 4, 8, 15):
+            if delay:
+                time.sleep(delay)
+            release = self.release()
+            if release is not None:
+                return release
+        raise ValueError(
+            f"GitHub did not list the new draft for {self.tag} within 30 seconds. "
+            "Use Re-run failed jobs on this run to continue staging it."
+        )
+
     def validate_release(self, release, tag_attempt_number):
         expected = marker(annotation(self.owner, tag_attempt_number))
         body = (release or {}).get("body") or ""
@@ -342,7 +356,7 @@ class Publisher:
             run("gh", "release", "create", self.tag, "--repo", self.repo, "--verify-tag", "--draft",
                 "--target", self.commit, "--title", self.tag, "--notes-file", "-",
                 "--prerelease=" + str(self.prerelease).lower(), stdin=body)
-            release = self.release()
+            release = self.wait_for_created_draft()
         self.validate_release(release, tag_attempt_number)
         missing, placeholders = self.asset_inventory(release)
         if missing and not release["draft"]:
