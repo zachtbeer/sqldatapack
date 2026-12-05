@@ -291,6 +291,37 @@ class PublishFlowTests(unittest.TestCase):
         self.received.append(package.name)
         return subprocess.CompletedProcess([], 0, "")
 
+    def test_stage_waits_for_new_draft_to_appear_in_release_list(self):
+        self.pub.attempt = 2
+        draft = self.draft
+        queries = iter((None, None, draft, draft))
+
+        def command(*args, **kwargs):
+            if args[:3] == ("gh", "release", "create"):
+                self.assertIn("--verify-tag", args)
+                return subprocess.CompletedProcess(args, 0, "")
+            return self.command(*args, **kwargs)
+
+        with patch.object(self.pub, "release", side_effect=lambda: next(queries)), \
+                patch.object(self.pub, "notes", return_value="release notes"), \
+                patch.object(publisher, "run", side_effect=command) as run, \
+                patch.object(publisher.time, "sleep") as wait:
+            self.assertFalse(self.pub.stage())
+
+        creates = [call for call in run.call_args_list if call.args[:3] == ("gh", "release", "create")]
+        self.assertEqual(1, len(creates))
+        self.assertEqual(1, wait.call_count)
+        self.assertEqual(set(self.pub.assets), {asset["name"] for asset in self.assets})
+        self.assertEqual([], self.pushes)
+
+    def test_invisible_draft_reports_timeout_without_creating_another(self):
+        with patch.object(self.pub, "release", return_value=None), patch.object(publisher.time, "sleep") as wait:
+            with self.assertRaisesRegex(ValueError, "GitHub did not list the new draft.*Re-run failed jobs"):
+                self.pub.wait_for_created_draft()
+
+        self.assertEqual(30, sum(call.args[0] for call in wait.call_args_list))
+        publisher.run.assert_not_called()
+
     def test_older_reserved_tag_cannot_resume_after_newer_release(self):
         self.pub.attempt = 2
         self.draft = None
